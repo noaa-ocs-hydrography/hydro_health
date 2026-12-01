@@ -13,6 +13,7 @@ import shutil
 import logging
 import string
 import re
+import psutil
 
 from datetime import datetime, date
 from osgeo import osr, gdal
@@ -103,15 +104,19 @@ class Engine:
             try:
                 # Force pending tasks to cancel rather than hanging cluster shutdown
                 self.client.cancel(self.client.futures, force=True)
-                self.client.close(timeout=10)
+                self.client.close(timeout=30)
             except Exception as e:
                 print(f"- Warning during client close: {e}", flush=True)
+            finally:
+                self.client = None
 
         if self.cluster:
             try:
-                self.cluster.close(timeout=10)
+                self.cluster.close(timeout=30)
             except Exception as e:
                 print(f"- Warning during cluster close: {e}", flush=True)
+            finally:
+                self.cluster = None
     
     def get_available_datasets(self, geometry_coords: str, digital_coast_folder: str) -> None:
         """Query NOWCoast REST API for available datasets"""
@@ -184,7 +189,6 @@ class Engine:
             
             ram_info = "Unknown"
             try:
-                import psutil
                 vm = psutil.virtual_memory()
                 ram_info = f"Free: {vm.available / (1024**3):.1f}GB / {vm.total / (1024**3):.1f}GB (Used: {vm.percent}%)"
             except ImportError:
@@ -300,8 +304,21 @@ class Engine:
     def setup_dask(self, env, processes=True, n_workers=4, threads_per_worker=2, memory_limit="8GB") -> None:
         """Create Dask objects outside of init"""
 
-        print(f"- Dask parameters: env={env}, processes={processes}, n_workers={n_workers}, threads_per_worker={threads_per_worker}, memory_limit={memory_limit}")
-        
+        if env == "local":
+            # Reserve ~25% of RAM (min 6 GB) for Windows/ArcGIS/OS overhead
+            total_ram_gb = psutil.virtual_memory().total / (1024**3)
+            safe_budget_gb = max(4, int(total_ram_gb * 0.75))  # ~24 GB on a 32 GB laptop
+
+            n_workers = min(n_workers, 2)
+            per_worker_gb = max(2, safe_budget_gb // n_workers)
+            memory_limit = f"{per_worker_gb}GB"
+
+        print(
+            f"- Dask parameters: env={env}, processes={processes}, "
+            f"n_workers={n_workers}, threads_per_worker={threads_per_worker}, "
+            f"memory_limit={memory_limit}"
+        )
+
         if env == 'aws':
             # Dynamically find cert and key
             tls_dir = pathlib.Path("/etc/dask/tls")
@@ -313,10 +330,20 @@ class Engine:
                 # "distributed.scheduler.dashboard.tls.key": str(keys[0]),
             })
             self.set_proj_path()
+
+        # Ensure spawned Windows worker processes inherit timeout settings
+        os.environ["DASK_DISTRIBUTED__SCHEDULER__WORKER_TTL"] = "30m"
+        os.environ["DASK_DISTRIBUTED__COMM__TIMEOUTS__CONNECT"] = "60s"
+        os.environ["DASK_DISTRIBUTED__COMM__TIMEOUTS__TCP"] = "60s"
+
         # Dask settings for all ENVs
         dask.config.set({
             "distributed.scheduler.allowed-failures": 10,
+            "distributed.scheduler.worker-ttl": "30m",
+            "distributed.comm.timeouts.connect": "60s",
+            "distributed.comm.timeouts.tcp": "60s",
         })
+        
         self.cluster = LocalCluster(processes=processes, n_workers=n_workers, threads_per_worker=threads_per_worker, memory_limit=memory_limit) # new port for SSL
         self.client = Client(self.cluster)
         # print(self.client.dashboard_link)
