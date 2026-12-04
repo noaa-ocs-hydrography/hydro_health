@@ -1,6 +1,6 @@
 """Prepare all training and prediction tile/year pairs independently.
 
-Prediction export is skipped when any expected predictor is at least 20%
+Prediction export is skipped when any expected predictor is at least 95%
 missing (prediction_max_missing_fraction). Skipped roles produce no cleaned
 or auxiliary files; stale outputs are removed. Training with too few eligible
 rows is also skipped. Each cleaned parquet is written before its auxiliaries.
@@ -37,11 +37,12 @@ INPUTS = REPOSITORY_ROOT / 'inputs'
 OUTPUTS = REPOSITORY_ROOT / 'outputs'
 
 DYNAMIC_BASES = ('hurr_strength_mean', 'tsm_mean')
+DTS_PREDICTOR = 'DTS_t'
 NON_PREDICTORS = {
     'X', 'Y', 'FID', 'tile_id', 'source', 'dataset_role',
     'year_t', 'year_t1', 'year_t1', 'interval_years', 'pair_id',
-    'bathy_t1', 'bathy_t1', 'delta_bathy', 'delta_rate', 'survey_end_date',
-    'geometry', 'prediction_row_usable', 'sample_weight',
+    'bathy_t1', 'bathy_t1', 'delta_bathy', 'delta_rate', 'distance_from_shore', 'survey_end_date',
+    'geometry', 'prediction_row_usable', 'sample_weight', 
 }
 
 def _pair_duration_years(pair: str) -> float:
@@ -113,7 +114,7 @@ def _ensure_training_targets(df: pd.DataFrame, pair: str, tolerance: float = 1e-
     return out
 
 def _normalize_master_predictors(predictors: Sequence[str]) -> list[str]:
-    """Normalize old dynamic suffixes to bases without changing feature order."""
+    """Normalize predictor names and include the batch distance-to-shore feature."""
 
     if isinstance(predictors, (str, bytes)) or not isinstance(predictors, (list, tuple)) or not predictors:
         raise ValueError('Master predictors must be a nonempty ordered list of names')
@@ -126,6 +127,8 @@ def _normalize_master_predictors(predictors: Sequence[str]) -> list[str]:
         if predictor in seen:
             raise ValueError(f'Duplicate master predictor: {predictor}')
         seen.add(predictor)
+        if predictor.lower() in {'dts', 'dts_t'}:
+            predictor = DTS_PREDICTOR
         for base in DYNAMIC_BASES:
             if predictor.startswith(base + '_'):
                 suffix = predictor[len(base) + 1:]
@@ -136,6 +139,8 @@ def _normalize_master_predictors(predictors: Sequence[str]) -> list[str]:
             raise ValueError(f'Target or metadata cannot be a predictor: {predictor}')
         if predictor not in result:
             result.append(predictor)
+    if DTS_PREDICTOR not in result:
+        result.append(DTS_PREDICTOR)
     return result
 
 def _build_pair_specific_predictors(master_predictors: Sequence[str], pair: str) -> list[str]:
@@ -168,7 +173,11 @@ def _align_predictors(df: pd.DataFrame, predictors: Sequence[str]) -> pd.DataFra
     for name in predictors:
         if name not in out:
             out[name] = np.nan
-    return _safe_numeric_cols(out, [*predictors, 'X', 'Y'])
+    out = _safe_numeric_cols(out, [*predictors, 'X', 'Y'])
+    if DTS_PREDICTOR in predictors:
+        # Shore distance is nonnegative. Mask negative raster NoData values.
+        out[DTS_PREDICTOR] = out[DTS_PREDICTOR].where(out[DTS_PREDICTOR] >= 0)
+    return out
 
 def _read_input_table(uri: str, crs: str, tile_id: str, pair: str, input_crs: str | None) -> pd.DataFrame:
     """Validate declared CRS, optional identity columns, and GeoParquet point X/Y."""
@@ -275,9 +284,9 @@ def _save_geoparquet(df: pd.DataFrame, path: Path, crs: str) -> None:
 
 def _role_paths(directory: str, pair: str, role: str) -> dict:
     base = UPath(directory)
-    paths = {'schema': base / f'locked_predictors_{pair}.parquet',
-             'missingness': base / f'predictor_missingness_{role}_{pair}.parquet',
-             'ready': base / f'ML_ready_{role}_{pair}.geoparquet'}
+    paths = {'ready': base / f'ML_ready_{role}_{pair}.geoparquet',
+             'schema': base / f'locked_predictors_{pair}.parquet',
+             'missingness': base / f'predictor_missingness_{role}_{pair}.parquet'}
     if role == 'training':
         paths['ranges'] = base / f'predictor_ranges_training_{pair}.parquet'
     return paths
@@ -310,9 +319,20 @@ def _write_json(value: dict, destination: UPath, is_aws: bool) -> None:
 def _remove_role_outputs(task: dict, role: str, keep: set | None = None) -> None:
     paths = _role_paths(task['directories'][role], task['pair'], role)
     keep = keep or set()
+    errors = []
     for key, path in paths.items():
-        if key not in keep and path.exists():
-            path.unlink()
+        if key in keep:
+            continue
+        try:
+            if path.exists():
+                path.unlink()
+        except FileNotFoundError:
+            # A prior cleanup may already have removed this output.
+            continue
+        except Exception as exc:
+            errors.append(f'{path}: {type(exc).__name__}: {exc}')
+    if errors:
+        raise OSError('Could not remove old outputs: ' + ' | '.join(errors))
 
 
 def _quality(table: pd.DataFrame, predictors: Sequence[str]) -> dict:
@@ -328,14 +348,18 @@ def _prepare_role(task: dict, role: str) -> dict:
     cfg, pair, tile = task['cfg'], task['pair'], task['tile_id']
     uri = task['sources'].get(role)
     result = {'role': role, 'source': uri, 'status': 'absent', 'reason': 'no_raw_batch'}
-    if not uri and role not in task.get('input_errors', {}):
+    if not uri and role not in task.get('input_errors', {}) and not task['overwrite']:
         return result
-    base = UPath(task['directories'][role])
-    paths = _role_paths(str(base), pair, role)
     published = False
     try:
         if role in task.get('input_errors', {}):
             raise ValueError(task['input_errors'][role])
+        if not uri:
+            _remove_role_outputs(task, role)
+            result['outputs'] = []
+            return result
+
+        paths = _role_paths(task['directories'][role], pair, role)
         table = _read_input_table(uri, task['crs'], tile, pair, cfg.get('input_crs'))
         table = _ensure_training_targets(table, pair) if role == 'training' else _ensure_pair_dates(table, pair)
         missing_columns = [name for name in task['predictors'] if name not in table]
@@ -391,8 +415,14 @@ def _prepare_role(task: dict, role: str) -> dict:
             result['outputs'] = []
             return result
         if result['status'] == 'success' and not task['overwrite'] and all(path.is_file() for path in paths.values()):
-            result.update(reason='existing_outputs', outputs=[str(path) for path in paths.values()])
-            return result
+            try:
+                with paths['schema'].open('rb') as stream:
+                    saved_predictors = pd.read_parquet(stream, columns=['predictor'])['predictor'].tolist()
+            except (OSError, ValueError, KeyError):
+                saved_predictors = []
+            if (DTS_PREDICTOR in saved_predictors) == (DTS_PREDICTOR in task['predictors']):
+                result.update(reason='existing_outputs', outputs=[str(path) for path in paths.values()])
+                return result
         temp_parent = cfg.get('worker_temp_dir')
         if temp_parent:
             Path(temp_parent).mkdir(parents=True, exist_ok=True)
@@ -437,6 +467,41 @@ def _prep_tile_task(task: dict) -> dict:
             'status': status, 'ok': not failures, 'roles': roles}
 
 
+def _format_prep_outcome(result: dict, completed: int, total: int) -> str:
+    """Format a single progress line for a tile and year pair."""
+    prefix = (
+        f'[{completed}/{total}] [DATA PREP] [{result["status"].upper()}] '
+        f'{result["region"]}/{result["tile_id"]} {result["pair"]}'
+    )
+    details = []
+    if result.get('reason'):
+        details.append(result['reason'])
+
+    for role, item in result['roles'].items():
+        status = item['status']
+        reason = item['reason']
+        if reason == 'existing_outputs':
+            detail = f'{role} EXISTS (outputs already present)'
+        else:
+            detail = f'{role} {status.upper()}'
+            if status != 'success':
+                detail += f' ({reason.replace("_", " ") if reason.isidentifier() else reason})'
+            if 'n_fit' in item:
+                detail += f', {item["n_fit"]:,}/{item["n_input"]:,} fit rows'
+            if 'n_usable' in item:
+                detail += f', {item["n_usable"]:,}/{item["n_input"]:,} usable rows'
+
+        if item.get('rejected_predictors'):
+            detail += f', {len(item["rejected_predictors"]):,} predictors at or above the missingness limit'
+        if item.get('warnings'):
+            detail += f', {len(item["warnings"]):,} warnings'
+        if item.get('cleanup_error'):
+            detail += f', cleanup failed ({item["cleanup_error"]})'
+        details.append(detail)
+
+    return ' '.join(' | '.join([prefix, *details]).splitlines())
+
+
 class DataPrepEngine(Engine):
     """Prepare the union of raw training/prediction tiles, using independent roles."""
 
@@ -457,7 +522,7 @@ class DataPrepEngine(Engine):
             'max_weight': 2.0, 'minimum_training_rows': 100, 'verbose_logging': True,
             'write_unusable_prediction': True,
             'missingness_warning_fraction': 0.20, 'worker_temp_dir': None,
-            'prediction_max_missing_fraction': 0.20,
+            'prediction_max_missing_fraction': 0.95,
             'n_workers': 16, 'threads_per_worker': 2, 'memory_limit': '6GB',
             'raise_on_failure': True,
         }
@@ -557,7 +622,7 @@ class DataPrepEngine(Engine):
     def collect_prediction_files(self) -> list:
         return self._collect_batches(self.prediction_tiles_dir, 'prediction')
 
-    def _build_task_params(self, training_files: list | None = None, overwrite: bool = True) -> list[dict]:
+    def _build_task_params(self, training_files: list | None = None) -> list[dict]:
         master = self._load_master_predictors()
         inventory = {'training': {}, 'prediction': {}}
         for role, directory in [('training', self.training_tiles_dir), ('prediction', self.prediction_tiles_dir)]:
@@ -604,7 +669,7 @@ class DataPrepEngine(Engine):
         for tile, pair in identities:
             task = {'tile_id': tile, 'pair': pair, 'region': self.region, 'sources': {}, 'input_errors': {},
                     'predictors': schemas[pair], 'cfg': self.settings, 'crs': str(self.target_crs),
-                    'is_aws': self.is_aws, 'overwrite': overwrite,
+                    'is_aws': self.is_aws, 'overwrite': self.overwrite,
                     'directories': {'training': str(self.ml_prep_train_dir / tile), 'prediction': str(self.ml_prep_pred_dir / tile)}}
             for role in ('training', 'prediction'):
                 candidates = inventory[role].get((tile, pair), [])
@@ -626,9 +691,9 @@ class DataPrepEngine(Engine):
                      'discovery_issues': [item for item in self.discovery_issues if item['region'] == region],
                      'results': results}, path, self.is_aws)
 
-    def execute_tasks(self, training_files: list | None = None, overwrite: bool = True) -> list[dict]:
+    def execute_tasks(self, training_files: list | None = None) -> list[dict]:
         from dask.distributed import as_completed
-        tasks = self._build_task_params(training_files, overwrite)
+        tasks = self._build_task_params(training_files)
         self.write_message(f'Submitting {len(tasks)} union training/prediction preparation tasks for {self.region}...', OUTPUTS)
         results = []
         futures = {future: task for future, task in zip(self.client.map(_prep_tile_task, tasks, pure=False), tasks)}
@@ -642,21 +707,13 @@ class DataPrepEngine(Engine):
                               'status': 'failed', 'ok': False, 'reason': f'Dask worker failure: {type(exc).__name__}: {exc}', 'roles': {}}
                 results.append(result)
                 self.results.append(result)
-                failures = [f'{role}: {item.get("reason")}' for role, item in result.get('roles', {}).items() if item.get('status') == 'failed']
-                label = 'FAIL' if not result.get('ok') else 'DONE'
-                self.write_message(f'[{label}] {self.region}/{task["tile_id"]}/{task["pair"]} ({completed}/{len(tasks)}): {result["status"]} {"; ".join(failures)}', OUTPUTS)
-                for role, item in result.get('roles', {}).items():
-                    if item.get('status') == 'skipped':
-                        rejected = ', '.join(f'{name}={100 * fraction:.1f}%' for name, fraction in item.get('rejected_predictors', {}).items())
-                        self.write_message(f'[SKIP] {self.region}/{task["tile_id"]}/{task["pair"]} {role}: {item.get("reason")}' + (f'; missingness: {rejected}' if rejected else ''), OUTPUTS)
-                    for message in item.get('warnings', []):
-                        self.write_message(f'[WARN] {self.region}/{task["tile_id"]}/{task["pair"]} {role}: {message}', OUTPUTS)
+                self.write_message(_format_prep_outcome(result, completed, len(tasks)), OUTPUTS)
         finally:
             for future in futures:
                 future.release()
         return results
 
-    def run(self, overwrite: bool = True) -> list[dict]:
+    def run(self) -> list[dict]:
         self.results, self.discovery_issues = [], []
         regions = self.param_lookup['eco_regions'].value
         if regions is None or isinstance(regions, (str, bytes)):
@@ -674,7 +731,7 @@ class DataPrepEngine(Engine):
                     self._resolve_paths(eco_region)
                     summary_path = self.reports_dir / f'data_prep_run_{self.run_id}.json'
                     self._write_run_summary(summary_path, eco_region, [], 'running')
-                    self.execute_tasks(overwrite=overwrite)
+                    self.execute_tasks()
                 except Exception as exc:
                     self.discovery_issues.append({'region': eco_region, 'reason': f'{type(exc).__name__}: {exc}'})
                     self.write_message(f'[FAIL] {eco_region}: {exc}', OUTPUTS)
@@ -701,3 +758,4 @@ class DataPrepEngine(Engine):
                 self.write_message(f'[WARN] Resource cleanup failed without replacing the original error: {exc}', OUTPUTS)
             finally:
                 shutil.rmtree(self.local_tmp_dir, ignore_errors=True)
+ 

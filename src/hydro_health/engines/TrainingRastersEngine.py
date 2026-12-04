@@ -139,6 +139,7 @@ def _process_training_raster(params: list) -> None:
         total_count,
         is_aws,
         local_tmp_dir_str,
+        overwrite,
     ) = params
 
     raster_name = pathlib.Path(raster_path).name.lower()
@@ -151,7 +152,7 @@ def _process_training_raster(params: list) -> None:
         else ""
     )
 
-    if output_path.exists():
+    if not overwrite and output_path.exists():
         Engine.write_message_dask(
             f" - [SKIP]{progress_str} File already exists: {raster_name}",
             str(OUTPUTS),
@@ -448,7 +449,8 @@ class TrainingRastersEngine(Engine):
                 i + 1,
                 total_train,
                 self.is_aws,
-                str(self.local_tmp_dir)
+                str(self.local_tmp_dir),
+                self.overwrite
             ]
             for i, file_path in enumerate(training_files)
         ]
@@ -473,7 +475,7 @@ class TrainingRastersEngine(Engine):
     def run(self) -> None:
         """Main entry point for evaluating training masks and processing rasters in parallel"""
         try:
-            self.setup_dask(self.param_lookup['env'], n_workers=2, threads_per_worker=1, memory_limit="12GB")
+            self.setup_dask(self.param_lookup['env'], n_workers=10, threads_per_worker=1, memory_limit="12GB")
             
             for eco_region in self.param_lookup['eco_regions'].value: 
                 self._resolve_paths(eco_region)
