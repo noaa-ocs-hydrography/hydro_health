@@ -9,9 +9,10 @@ import json
 import re
 import shutil
 import tempfile
-import traceback
 from dataclasses import dataclass
 from pathlib import Path
+
+from distributed import as_completed
 
 import geopandas as gpd
 import numpy as np
@@ -45,6 +46,27 @@ NON_PREDICTORS = {
     "prediction_row_usable",
     "sample_weight",
 }
+
+def _nodata_sentinels(nodata_value: float = -9999.0) -> list[float]:
+    """Recognize both historical sentinels and the inherited engine NoData."""
+
+    values = {9999.0, -9999.0}
+    if nodata_value is not None and np.isfinite(float(nodata_value)):
+        values.add(float(nodata_value))
+    return sorted(values)
+
+
+def _clean_model_values(frame: pd.DataFrame, columns, nodata_value: float = -9999.0) -> pd.DataFrame:
+    """Normalize model values without changing identifiers or valid coordinates."""
+
+    out = frame.copy()
+    sentinels = _nodata_sentinels(nodata_value)
+    for column in dict.fromkeys(columns):
+        if column in out:
+            values = pd.to_numeric(out[column], errors="raise")
+            out[column] = values.mask(values.isin(sentinels), np.nan)
+    return out
+
 
 def _xgb_params(model_cfg: dict, seed: int) -> dict:
     """Build the shared XGBoost parameters for CV and bootstrap training."""
@@ -82,19 +104,6 @@ def _validate_training_changes(frame: pd.DataFrame) -> None:
         raise ValueError("Prepared delta_bathy does not match bathy_t1 minus bathy_t")
     if not np.isclose(rate, delta / interval, rtol=tolerance, atol=change_atol / interval).all():
         raise ValueError("Prepared delta_rate does not match delta_bathy / interval_years")
-
-def _write_task_progress(cfg: dict, message: str, verbose_only: bool = False) -> None:
-    """Include region and task identity in worker progress messages."""
-
-    if verbose_only and not cfg["model_config"]["verbose_logging"]:
-        return
-    number, total = cfg.get("task_number", 1), cfg.get("task_total", 1)
-    region, tile_id, pair = cfg["region"], cfg["tile_id"], cfg["pair"]
-    stage = "MODEL TRAINING" if cfg.get("training_geoparquet") else "PREDICTION DEPLOYMENT"
-    Engine.write_message_dask(
-        f"[{region} | {stage} | task {number}/{total}: {tile_id}, {pair}] {message}",
-        Path(cfg["log_dir"]),
-    )
 
 def _stable_seed(global_seed: int, *parts: object) -> int:
     """Helper to generate a stable, reproducible random seed based on inputs."""
@@ -285,7 +294,7 @@ def _fit_cv_fold(fold: int, folds: np.ndarray, features: pd.DataFrame, labels: n
     )
     return row, predictions
 
-def _choose_rounds_spatial_cv(coordinates: pd.DataFrame, features: pd.DataFrame, labels: np.ndarray, weights: np.ndarray, model_cfg: dict, seed: int, audit: dict, progress_cfg: dict | None = None, *, crs: str) -> int:
+def _choose_rounds_spatial_cv(coordinates: pd.DataFrame, features: pd.DataFrame, labels: np.ndarray, weights: np.ndarray, model_cfg: dict, seed: int, audit: dict, *, crs: str) -> int:
     """Select boosting rounds with native balanced hexagonal spatial CV."""
 
     mode = model_cfg["round_selection_mode"]
@@ -331,7 +340,7 @@ def _choose_rounds_spatial_cv(coordinates: pd.DataFrame, features: pd.DataFrame,
     audit["grid_origin"] = (
         coordinates[["X", "Y"]].min().to_numpy(dtype=np.float32)
         + (coordinates[["X", "Y"]].max().to_numpy(dtype=np.float32)
-           - coordinates[["X", "Y"]].min().to_numpy(dtype=np.float32)) / 2
+        - coordinates[["X", "Y"]].min().to_numpy(dtype=np.float32)) / 2
     ).tolist()
     audit["folds"] = pd.DataFrame(
         {
@@ -351,13 +360,7 @@ def _choose_rounds_spatial_cv(coordinates: pd.DataFrame, features: pd.DataFrame,
         return max(floor, fallback) if mode == "cv_with_floor" else fallback
     best_iters, rows, oof = [], [], []
 
-    for fold_number, fold in enumerate(unique_folds, start=1):
-        if progress_cfg is not None:
-            _write_task_progress(
-                progress_cfg,
-                f"Training spatial CV fold {fold_number}/{len(unique_folds)}.",
-                verbose_only=True,
-            )
+    for fold in unique_folds:
         try:
             row, predictions = _fit_cv_fold(
                 fold, folds, features, labels, weights, model_cfg, seed
@@ -391,11 +394,21 @@ def _choose_rounds_spatial_cv(coordinates: pd.DataFrame, features: pd.DataFrame,
     )
     return max(floor, selected) if mode == "cv_with_floor" else max(50, selected)
 
-def _translate_predictions(predicted_bathy: np.ndarray, baseline_bathy: np.ndarray, interval_years: np.ndarray, horizon: float) -> dict:
+def _translate_predictions(predicted_bathy: np.ndarray, baseline_bathy: np.ndarray, interval_years: np.ndarray, horizon: float, nodata_value: float = -9999.0) -> dict:
     """Derive later-minus-earlier change, annualized rate and standardized horizon values. """
 
-    delta = predicted_bathy - baseline_bathy
-    rate = delta / interval_years
+    sentinels = _nodata_sentinels(nodata_value)
+    predicted_bathy, baseline_bathy, interval_years = (
+        np.asarray(values, dtype=float).copy()
+        for values in (predicted_bathy, baseline_bathy, interval_years)
+    )
+    for values in (predicted_bathy, baseline_bathy, interval_years):
+        values[np.isin(values, sentinels) | ~np.isfinite(values)] = np.nan
+    valid = (np.isfinite(predicted_bathy) & np.isfinite(baseline_bathy)
+             & np.isfinite(interval_years) & (interval_years > 0))
+    predicted_bathy = np.where(valid, predicted_bathy, np.nan)
+    delta = np.where(valid, predicted_bathy - baseline_bathy, np.nan)
+    rate = np.divide(delta, interval_years, out=np.full_like(delta, np.nan), where=valid)
     standard_delta = rate * np.float32(horizon)
     return {
         "mean_predicted_bathy_t1": predicted_bathy,
@@ -447,7 +460,7 @@ def _calculate_model_weights(change_vec: np.ndarray, model_cfg: dict) -> np.ndar
         raise ValueError("Calculated weights must be finite and positive")
     return w
 
-def _prepare_model_data(train_df: pd.DataFrame, pred_df: pd.DataFrame | None, locked_predictors: list[str]) -> tuple[pd.DataFrame, pd.DataFrame | None, pd.DataFrame, pd.DataFrame | None, list[str]]:
+def _prepare_model_data(train_df: pd.DataFrame, pred_df: pd.DataFrame | None, locked_predictors: list[str], nodata_value: float = -9999.0) -> tuple[pd.DataFrame, pd.DataFrame | None, pd.DataFrame, pd.DataFrame | None, list[str]]:
     """Use DataPrep's ordered schema: bathy_t plus drivers predicts bathy_t1.
 
     Keep predictor NAs and all prediction rows. No silent feature
@@ -480,13 +493,17 @@ def _prepare_model_data(train_df: pd.DataFrame, pred_df: pd.DataFrame | None, lo
     }
     if missing := (required_train | set(predictors)) - set(train_df.columns):
         raise ValueError(f"Missing required ML-ready training columns: {sorted(missing)}")
+    train_df = _clean_model_values(
+        train_df, predictors + ["bathy_t", "bathy_t1", "interval_years", "delta_bathy", "delta_rate"],
+        nodata_value,
+    )
     essential = np.isfinite(
         train_df[["X", "Y", "bathy_t", "bathy_t1", "interval_years"]].to_numpy()
     ).all(axis=1)
     essential &= train_df["interval_years"].to_numpy() > 0
     if not essential.all():
         raise ValueError(
-            'ML-ready training has invalid essential fields; rerun DataPrep instead of dropping rows'
+            'ML-ready training has invalid essential fields (including NoData); rerun DataPrep instead of dropping rows'
         )
     train_df = train_df.reset_index(drop=True)
     _validate_training_changes(train_df)
@@ -498,10 +515,10 @@ def _prepare_model_data(train_df: pd.DataFrame, pred_df: pd.DataFrame | None, lo
             'Predictors contain infinity; diagnose source data rather than impute it'
         )
     
-    pred_df, pred_features = _prepare_prediction_data(pred_df, predictors)
+    pred_df, pred_features = _prepare_prediction_data(pred_df, predictors, nodata_value)
     return train_df, pred_df, train_features, pred_features, predictors
 
-def _prepare_prediction_data(pred_df: pd.DataFrame | None, predictors: list[str]) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
+def _prepare_prediction_data(pred_df: pd.DataFrame | None, predictors: list[str], nodata_value: float = -9999.0) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
     """Validate deployment rows independently of the availability of training data."""
     if pred_df is None:
         return None, None
@@ -513,7 +530,9 @@ def _prepare_prediction_data(pred_df: pd.DataFrame | None, predictors: list[str]
             f'Training-first schema cannot deploy; missing prediction fields: {sorted(missing)}'
         )
     
-    pred_df = pred_df.reset_index(drop=True)
+    pred_df = _clean_model_values(
+        pred_df, predictors + ["bathy_t", "interval_years"], nodata_value,
+    ).reset_index(drop=True)
     usable = np.isfinite(
         pred_df[["X", "Y", "bathy_t", "interval_years"]].to_numpy()
     ).all(axis=1)
@@ -645,12 +664,6 @@ def _fit_bootstrap_model(inputs: ModelInputs, cfg: dict, seed: int, bootstrap_in
     model_seed = _stable_seed(seed, "xgb_model", bootstrap_index)
     rng = np.random.default_rng(bootstrap_seed)
     indices = rng.integers(0, len(train_df), size=len(train_df), dtype=np.int32)
-    n_boot = model_cfg["n_boot"]
-    _write_task_progress(
-        cfg,
-        f'Training bootstrap {bootstrap_index}/{n_boot}: {best_rounds} rounds, {len(train_df):,} training rows.',
-        verbose_only=True,
-    )
     dtrain = xgb.DMatrix(
         x_fit[indices],
         label=labels[indices],
@@ -724,28 +737,13 @@ def _fit_bootstrap_ensemble(inputs: ModelInputs, cfg: dict, best_rounds: int, se
             inputs, cfg, seed, bootstrap_index, best_rounds, local_tmp_dir
         )
         bootstrap_audit.append(audit)
-        _write_task_progress(
-            cfg,
-            f'Predicting training rows: bootstrap {bootstrap_index}/{n_boot}, {len(train_df):,} rows.',
-            verbose_only=True,
-        )
         train_prediction = model.predict(d_full)
         _update_running_stats(train_mean, train_m2, train_prediction, bootstrap_index)
         if d_pred is not None:
-            _write_task_progress(
-                cfg,
-                f'Predicting deployment rows: bootstrap {bootstrap_index}/{n_boot}, {int(pred_usable.sum()):,}/{len(pred_df):,} usable rows.',
-                verbose_only=True,
-            )
             prediction = np.full(len(pred_df), np.nan, dtype=np.float32)
             prediction[pred_usable] = model.predict(d_pred)
             _update_running_stats(pred_mean, pred_m2, prediction, bootstrap_index)
 
-        _write_task_progress(
-            cfg,
-            f"Computing diagnostics: bootstrap {bootstrap_index}/{n_boot}.",
-            verbose_only=True,
-        )
         importance, shap = _bootstrap_diagnostics(
             model, x_fit, predictors, model_cfg, seed, bootstrap_index
         )
@@ -768,7 +766,13 @@ def _fit_bootstrap_ensemble(inputs: ModelInputs, cfg: dict, best_rounds: int, se
 def _prediction_summary(frame: pd.DataFrame, mean: np.ndarray, m2: np.ndarray, model_cfg: dict, training: bool = False) -> pd.DataFrame:
     """Build shared prediction/change/rate columns for either dataset role."""
 
-    summary = frame.copy()
+    nodata_value = model_cfg.get("nodata_value", -9999.0)
+    summary = _clean_model_values(
+        frame, ["bathy_t", "bathy_t1", "interval_years", "delta_bathy", "delta_rate"], nodata_value,
+    )
+    mean = np.asarray(mean, dtype=float).copy()
+    if "prediction_row_usable" in summary:
+        mean[~summary.prediction_row_usable.eq(True).to_numpy()] = np.nan
     n_boot = model_cfg["n_boot"]
     sd = (
         np.sqrt(np.maximum(m2, np.float32(0)) / np.float32(n_boot - 1))
@@ -780,11 +784,17 @@ def _prediction_summary(frame: pd.DataFrame, mean: np.ndarray, m2: np.ndarray, m
         summary.bathy_t.to_numpy(),
         summary.interval_years.to_numpy(),
         model_cfg["standard_horizon_years"],
+        nodata_value,
     ).items():
         summary[column] = values
+    sd = np.where(np.isfinite(summary.mean_predicted_bathy_t1.to_numpy()), sd, np.nan)
     summary["uncertainty_sd_bathy_t1"] = sd
     summary["uncertainty_sd_change"] = sd
-    summary["uncertainty_sd_rate"] = sd / summary.interval_years.to_numpy()
+    intervals = summary.interval_years.to_numpy(dtype=float)
+    summary["uncertainty_sd_rate"] = np.divide(
+        sd, intervals, out=np.full_like(sd, np.nan, dtype=float),
+        where=np.isfinite(intervals) & (intervals > 0),
+    )
     if training:
         summary["delta_residual"] = summary.delta_bathy - summary.mean_predicted_change
         summary["prediction_residual"] = summary.bathy_t1 - summary.mean_predicted_bathy_t1
@@ -859,7 +869,6 @@ def _save_model_outputs(inputs: ModelInputs, ensemble: dict, cfg: dict, best_rou
         if role == "prediction":
             summary["local_source_model_tile"] = cfg["tile_id"]
             summary["local_source_model_distance"] = 0.0
-        _write_task_progress(cfg, f"Saving {role} GeoParquet summary: {len(summary):,} rows.")
         _save_geoparquet(summary, paths[f"{role}_summary_geo"], cfg["crs"], tmp_dir)
         if role == "training":
             metrics = _model_metrics(
@@ -886,7 +895,6 @@ def _save_model_outputs(inputs: ModelInputs, ensemble: dict, cfg: dict, best_rou
 
 def _load_prepared_frame(path: str, role: str, cfg: dict) -> pd.DataFrame:
     """Read a prepared table and verify its CRS and row identities."""
-    _write_task_progress(cfg, f"Loading {role} input.")
     spatial = _read_geoparquet(path)
     if spatial.crs is None or spatial.crs != cfg["crs"]:
         raise ValueError(f"{role} CRS must already be {cfg['crs']}")
@@ -898,7 +906,6 @@ def _load_prepared_frame(path: str, role: str, cfg: dict) -> pd.DataFrame:
     for column, expected in (("tile_id", cfg["tile_id"]), ("pair_id", cfg["pair"])):
         if column in frame and not frame[column].eq(expected).all():
             raise ValueError(f"{role} {column} does not match {expected}")
-    _write_task_progress(cfg, f"Loaded {role} input: {len(frame):,} rows.")
     return frame
 
 def _load_model_inputs(cfg: dict) -> ModelInputs:
@@ -913,11 +920,8 @@ def _load_model_inputs(cfg: dict) -> ModelInputs:
         try:
             prediction = _load_prepared_frame(cfg["prediction_geoparquet"], "prediction", cfg)
         except FileNotFoundError:
-            _write_task_progress(cfg, "Prediction input is missing; continuing with training only.")
             cfg["prediction_geoparquet"] = None
-    else:
-        _write_task_progress(cfg, "No matching prediction input; continuing with training only.")
-    inputs = ModelInputs(*_prepare_model_data(train, prediction, schema.predictor.tolist()))
+    inputs = ModelInputs(*_prepare_model_data(train, prediction, schema.predictor.tolist(), cfg["model_config"].get("nodata_value", -9999.0)))
     inputs.train["sample_weight"] = _calculate_model_weights(
         inputs.train.delta_bathy.to_numpy(), cfg["model_config"]
     )
@@ -932,7 +936,6 @@ def _predict_saved_tile_task(cfg: dict) -> dict:
     metadata_path = UPath(cfg.get("source_metadata_path", paths["model_metadata"]))
     source_tile = cfg.get("source_model_tile", cfg["tile_id"])
     if not metadata_path.exists():
-        _write_task_progress(cfg, "NOT MODELED: prediction input exists, but no training input or saved same-tile/year-pair ensemble exists.")
         return dict(identity, ok=False, skipped=True, reason="no_training_or_saved_model", n_prediction_rows=None)
     with metadata_path.open("rt", encoding="utf-8") as stream:
         metadata = json.load(stream)
@@ -951,13 +954,11 @@ def _predict_saved_tile_task(cfg: dict) -> dict:
     if isinstance(n_boot, bool) or not isinstance(n_boot, int) or n_boot < 1 or len(model_uris) != n_boot or len(set(model_uris)) != n_boot:
         raise ValueError("Saved ensemble model list does not match n_boot")
     if any(not UPath(uri).exists() for uri in model_uris):
-        _write_task_progress(cfg, "NOT MODELED: saved same-tile/year-pair ensemble is incomplete; training input is unavailable.")
         return dict(identity, ok=False, skipped=True, reason="incomplete_saved_ensemble")
     if not cfg["overwrite"] and UPath(paths["prediction_summary_geo"]).exists():
-        _write_task_progress(cfg, "SKIPPING prediction: summary exists and overwrite=False.")
         return dict(identity, ok=True, skipped=True, reason="outputs_complete")
     frame = _load_prepared_frame(cfg["prediction_geoparquet"], "prediction", cfg)
-    frame, features = _prepare_prediction_data(frame, predictors)
+    frame, features = _prepare_prediction_data(frame, predictors, cfg["model_config"].get("nodata_value", -9999.0))
     usable = frame.prediction_row_usable.to_numpy(dtype=bool)
     mean = np.where(usable, np.float32(0.0), np.float32(np.nan))
     m2 = mean.copy()
@@ -972,7 +973,6 @@ def _predict_saved_tile_task(cfg: dict) -> dict:
             values = np.full(len(frame), np.nan, dtype=np.float32)
             values[usable] = model.predict(matrix)
             _update_running_stats(mean, m2, values, index)
-        _write_task_progress(cfg, f"Reused saved bootstrap {index}/{n_boot}.", verbose_only=True)
     # Use the original ensemble size and horizon, not settings for a new fit.
     summary_cfg = dict(cfg["model_config"], n_boot=n_boot, standard_horizon_years=metadata["model_config"]["standard_horizon_years"])
     summary = _prediction_summary(frame, mean, m2, summary_cfg)
@@ -984,10 +984,50 @@ def _predict_saved_tile_task(cfg: dict) -> dict:
     deployment_metadata = dict(metadata, tile_id=cfg["tile_id"], source_model_tile=source_tile,
         source_model_distance=cfg.get("source_model_distance", 0.0), source_metadata_path=str(metadata_path),
         n_prediction_rows=len(frame), n_prediction_usable=int(usable.sum()),
-        prediction_model_source="tile_native" if source_tile == cfg["tile_id"] else "nearest_local_model")
-    _save_json(deployment_metadata, str(UPath(cfg["prediction_output_dir"]) / f"LOCAL_prediction_metadata_{cfg['pair']}.json"))
-    _write_task_progress(cfg, f"Completed prediction from saved ensemble: {int(usable.sum()):,}/{len(frame):,} usable rows.")
-    return dict(identity, ok=True, skipped=False, task_type="prediction_only", n_prediction_rows=len(frame), n_prediction_usable=int(usable.sum()))
+    prediction_model_source="tile_native" if source_tile == cfg["tile_id"] else "nearest_local_model")
+    _save_json(deployment_metadata, str(_deployment_metadata_path(cfg)))
+    return dict(identity, ok=True, skipped=False, task_type="prediction_only",
+                n_prediction_rows=len(frame), n_prediction_usable=int(usable.sum()),
+                source_model_tile=source_tile, source_model_distance=cfg.get("source_model_distance", 0.0))
+
+def _deployment_metadata_path(cfg: dict) -> UPath:
+    return UPath(cfg["prediction_output_dir"]) / f"LOCAL_prediction_metadata_{cfg['pair']}.json"
+
+
+def _remove_task_outputs(cfg: dict) -> None:
+    """Clear owned outputs for this pair, preserving donor models during deployment."""
+    paths = cfg["output_paths"]
+    owned = [paths["prediction_summary_geo"], str(_deployment_metadata_path(cfg))]
+    errors = []
+    if cfg["training_geoparquet"]:
+        owned = [paths["model_metadata"], paths["training_summary_geo"], *owned, *cfg["owned_outputs"]]
+        model_dir = UPath(cfg["training_output_dir"]) / "models"
+        try:
+            if model_dir.is_dir():
+                owned.extend(str(path) for path in model_dir.glob(f"model_boot_*_{cfg['pair']}.json"))
+        except Exception as exc:
+            errors.append(f"{model_dir}: {type(exc).__name__}: {exc}")
+
+    for path in dict.fromkeys(owned):
+        target = UPath(path)
+        try:
+            if target.exists():
+                target.unlink()
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            errors.append(f"{target}: {type(exc).__name__}: {exc}")
+    if errors:
+        raise OSError("Could not remove outputs: " + " | ".join(errors))
+
+
+def _discard_failed_outputs(cfg: dict, result: dict) -> None:
+    if cfg["overwrite"]:
+        try:
+            _remove_task_outputs(cfg)
+        except Exception as exc:
+            result["cleanup_error"] = str(exc)
+
 
 def _prepare_outputs(cfg: dict) -> bool:
     """Skip complete runs; allow retries when only some outputs exist."""
@@ -996,23 +1036,13 @@ def _prepare_outputs(cfg: dict) -> bool:
     required = [path for key, path in paths.items() if isinstance(path, str) and (key != "prediction_summary_geo" or cfg["prediction_geoparquet"])]
     required.extend(paths["models"])
     if not cfg["overwrite"] and all(UPath(path).exists() for path in required):
-        _write_task_progress(
-            cfg,
-            'SKIPPING tile/year pair: all required outputs exist and overwrite=False.',
-        )
         return False
     if not cfg["overwrite"]:
         metadata = UPath(paths["model_metadata"])
         if metadata.exists():
             metadata.unlink()
     if cfg["overwrite"]:
-        old_models = UPath(cfg["training_output_dir"]) / "models"
-        owned = cfg["owned_outputs"] + [str(path) for path in old_models.glob(f"model_boot_*_{cfg['pair']}.json")]
-        owned.append(str(UPath(cfg["prediction_output_dir"]) / f"LOCAL_prediction_metadata_{cfg['pair']}.json"))
-        for path in set(owned):
-            target = UPath(path)
-            if target.exists():
-                target.unlink()
+        _remove_task_outputs(cfg)
     for role in ("training", "prediction"):
         UPath(cfg[f"{role}_output_dir"]).mkdir(parents=True, exist_ok=True)
     return True
@@ -1020,12 +1050,12 @@ def _prepare_outputs(cfg: dict) -> bool:
 def _train_tile_task(cfg: dict) -> dict:
     """Load, fit and save one tile/year pair through a Dask worker."""
 
-    log_dir = Path(cfg["log_dir"])
-    log_dir.mkdir(parents=True, exist_ok=True)
     try:
-        _write_task_progress(cfg, "Starting task.")
         if not cfg["training_geoparquet"]:
-            return _predict_saved_tile_task(cfg)
+            result = _predict_saved_tile_task(cfg)
+            if not result["ok"]:
+                _discard_failed_outputs(cfg, result)
+            return result
         if not cfg["overwrite"]:
             metadata_path = UPath(cfg["output_paths"]["model_metadata"])
             if metadata_path.exists():
@@ -1033,21 +1063,14 @@ def _train_tile_task(cfg: dict) -> dict:
                     metadata = json.load(stream)
                 models = metadata.get("model_uris", [])
                 if (metadata.get("tile_id") == cfg["tile_id"] and metadata.get("pair") == cfg["pair"]
-                        and metadata.get("crs") == cfg["crs"] and metadata.get("target") == "bathy_t1"
-                        and models and len(models) == metadata.get("n_boot")
-                        and len(set(models)) == len(models) and all(UPath(uri).exists() for uri in models)):
-                    _write_task_progress(cfg, "SKIPPING training: complete saved ensemble exists; missing predictions are handled during deployment.")
+                    and metadata.get("crs") == cfg["crs"] and metadata.get("target") == "bathy_t1"
+                    and models and len(models) == metadata.get("n_boot")
+                and len(set(models)) == len(models) and all(UPath(uri).exists() for uri in models)):
                     return dict(ok=True, skipped=True, reason="saved_ensemble_exists", region=cfg["region"], tile_id=cfg["tile_id"], pair=cfg["pair"])
             existing = [path for path in cfg["owned_outputs"] if UPath(path).exists()]
             if existing:
-                _write_task_progress(cfg, "SKIPPING incomplete existing outputs: set overwrite=True to rebuild this tile/year pair safely.")
                 return dict(ok=False, skipped=True, reason="incomplete_outputs_require_overwrite", region=cfg["region"], tile_id=cfg["tile_id"], pair=cfg["pair"])
         inputs = _load_model_inputs(cfg)
-        if inputs.prediction is not None:
-            usable_count = int(inputs.prediction.prediction_row_usable.sum())
-            _write_task_progress(cfg, f'Prediction eligibility: {usable_count:,}/{len(inputs.prediction):,} usable rows.')
-            if usable_count == 0:
-                _write_task_progress(cfg, "No usable prediction rows; training will continue and prediction rows will retain NaN outputs.")
         if not _prepare_outputs(cfg):
             return {
                 "ok": True, "skipped": True, "reason": "outputs_complete",
@@ -1060,7 +1083,6 @@ def _train_tile_task(cfg: dict) -> dict:
             cfg["pair"],
         )
         audit = {}
-        _write_task_progress(cfg, "Selecting boosting rounds.")
         best_rounds = _choose_rounds_spatial_cv(
             inputs.train[["X", "Y"]],
             inputs.train_features,
@@ -1069,14 +1091,11 @@ def _train_tile_task(cfg: dict) -> dict:
             cfg["model_config"],
             _stable_seed(seed, "cv"),
             audit,
-            progress_cfg=cfg,
             crs=cfg["crs"],
         )
-        _write_task_progress(cfg, f"Selected {best_rounds} boosting rounds; starting ensemble.")
         with tempfile.TemporaryDirectory(prefix="hhm_xgb_") as tmp_dir:
             ensemble = _fit_bootstrap_ensemble(inputs, cfg, best_rounds, seed, tmp_dir)
             _save_model_outputs(inputs, ensemble, cfg, best_rounds, audit, tmp_dir)
-        _write_task_progress(cfg, "Completed training and output saving.")
         return {
             "ok": True,
             "skipped": False,
@@ -1090,9 +1109,50 @@ def _train_tile_task(cfg: dict) -> dict:
             "best_iteration": best_rounds,
         }
     except Exception as exc:
-        _write_task_progress(cfg, f"FAILED task: {exc}")
-        Engine.write_message_dask(traceback.format_exc(), log_dir)
-        return dict(ok=False, skipped=False, region=cfg["region"], tile_id=cfg["tile_id"], pair=cfg["pair"], reason=str(exc))
+        return _failed_task_result(cfg, f"{type(exc).__name__}: {exc}")
+
+
+def _failed_task_result(cfg: dict, reason: str, *, skipped: bool = False) -> dict:
+    result = dict(ok=False, skipped=skipped, region=cfg["region"], tile_id=cfg["tile_id"],
+                  pair=cfg["pair"], reason=reason)
+    _discard_failed_outputs(cfg, result)
+    return result
+
+
+def _format_tile_outcome(outcomes: dict, completed: int, total: int) -> str:
+    """Combine training and deployment into one line for a tile/year pair."""
+    details = []
+    statuses = []
+    for role, result in outcomes.items():
+        if result.get("cleanup_error"):
+            status = "FAILED"
+        elif result["skipped"]:
+            status = "EXISTS" if result["ok"] else "SKIPPED"
+        else:
+            status = "SUCCESS" if result["ok"] else "FAILED"
+        statuses.append(status)
+        detail = f"{role} {status}"
+        reason = result.get("reason")
+        if reason:
+            detail += f" ({reason.replace('_', ' ') if reason.isidentifier() else reason})"
+        if role == "training" and "n_fit" in result:
+            detail += f", {result['n_fit']:,} fit rows, {result['best_iteration']:,} rounds"
+        if role == "prediction" and "n_prediction_usable" in result:
+            detail += f", {result['n_prediction_usable']:,}/{result['n_prediction_rows']:,} usable rows"
+            detail += f", model {result['source_model_tile']} ({result['source_model_distance']:,.1f} m)"
+        if result.get("cleanup_error"):
+            detail += f", cleanup failed ({result['cleanup_error']})"
+        details.append(detail)
+
+    if any(status in ("SUCCESS", "EXISTS") for status in statuses):
+        status = ("PARTIAL" if any(s in ("FAILED", "SKIPPED") for s in statuses)
+                  else "SUCCESS" if "SUCCESS" in statuses else "EXISTS")
+    else:
+        status = "FAILED" if "FAILED" in statuses else "SKIPPED"
+    identity = next(iter(outcomes.values()))
+    prefix = (f"[{completed}/{total}] [XGBOOST] [{status}] "
+              f"{identity['region']}/{identity['tile_id']} {identity['pair']}")
+    return " ".join(" | ".join([prefix, *details]).splitlines())
 
 class XGBoostModelingEngine(Engine):
     """Train prepared tile/year-pair ensembles for each configured ecoregion."""
@@ -1107,6 +1167,7 @@ class XGBoostModelingEngine(Engine):
         self.tile_id = None
         self.pair = None
         self.model_config = {
+            "nodata_value": float(self.nodata_value),  # Workers also recognize both 9999 and -9999 as missing.
             "max_depth": 4,  # Maximum depth of each tree; deeper trees learn more complex patterns but can overfit.
             "eta": 0.01,  # Learning rate: scales each tree's contribution; smaller values usually need more rounds.
             "gamma": 1.0,  # Minimum loss reduction required for a split; higher values discourage additional splits.
@@ -1136,13 +1197,11 @@ class XGBoostModelingEngine(Engine):
             "minimum_training_rows": 100,  # Custom: the minimum eligible observations required to train a model.
             "global_seed": 12345,  # Custom: random seed for reproducibility where your code passes it to random operations.
             "shap_sample_rows": 1000,  # Custom: the number, or maximum number, of rows used for SHAP explanations.
-            "overwrite": False, # Custom: whether to overwrite existing outputs; if False, existing outputs may be reused or skipped.
             "xgb_workers": 16,  # Custom: number of parallel workers available for model tasks.
             "xgb_memory_limit": "4GB",  # Custom: memory allowance per worker; confirm whether enforced by your scheduler.
             "xgb_threads_per_worker": 2,  # Custom: CPU threads allocated to XGBoost within each worker.
-            "xgb_tasks_per_batch": 32,  # Custom: model tasks submitted together per batch; concurrency depends on scheduling.
+            "xgb_tasks_per_batch": 32,  # Custom: maximum number of model tasks in flight.
             "xgb_processes": True,  # Custom: runs workers in separate processes rather than using threads only.
-            "verbose_logging": True,  # Custom: enables detailed progress and diagnostic logging.
         }
         for key in (
             "n_boot",
@@ -1299,7 +1358,6 @@ class XGBoostModelingEngine(Engine):
                     "model_config": self.model_config,
                     "output_paths": paths,
                     "owned_outputs": sorted(set(owned)),
-                    "log_dir": str(self.outputs_dir),
                 }
             )
 
@@ -1329,6 +1387,7 @@ class XGBoostModelingEngine(Engine):
             raise ValueError("Deployment grid contains duplicate tile_id values")
         points = dict(zip(grid.tile_id, grid.geometry.representative_point()))
         inventories = {}
+        unreadable_metadata = 0
         for path in sorted(self.xgb_out_dir.rglob("LOCAL_model_metadata_*.json"), key=str):
             try:
                 with path.open("rt", encoding="utf-8") as stream:
@@ -1342,8 +1401,10 @@ class XGBoostModelingEngine(Engine):
                 if not models or len(models) != meta.get("n_boot") or len(set(models)) != len(models) or not all(UPath(uri).exists() for uri in models):
                     continue
                 inventories.setdefault(pair, {})[tile] = str(path)
-            except (ValueError, KeyError, OSError) as exc:
-                self.write_message(f"Ignoring unusable model metadata {path}: {exc}", self.outputs_dir)
+            except (ValueError, KeyError, OSError):
+                unreadable_metadata += 1
+        if unreadable_metadata:
+            self.write_message(f"Ignored {unreadable_metadata:,} unreadable model metadata files.", self.outputs_dir)
         spatial_indexes = {}
         for pair, candidates in inventories.items():
             donor_ids = sorted(candidates)
@@ -1354,8 +1415,8 @@ class XGBoostModelingEngine(Engine):
             candidates = inventories.get(pair, {})
             reason = "missing_or_invalid_tile_polygon" if tile not in points else "no_trained_models_for_year_pair" if not candidates else None
             if reason:
-                self.write_message(f"NOT MODELED {cfg['region']}/{tile}/{pair}: {reason}", self.outputs_dir)
-                results.append(dict(ok=False, skipped=True, region=cfg["region"], tile_id=tile, pair=pair, reason=reason))
+                job = dict(cfg, training_geoparquet=None, overwrite=self.overwrite)
+                results.append(_failed_task_result(job, reason, skipped=True))
                 continue
             if tile in candidates:
                 source = tile
@@ -1365,54 +1426,70 @@ class XGBoostModelingEngine(Engine):
                 source = min(donor_ids[int(index)] for index in nearest)
             distance = float(points[tile].distance(points[source]))
             self.task_configs.append(dict(cfg, training_geoparquet=None,
-                source_model_tile=source, source_model_distance=distance, source_metadata_path=candidates[source]))
-            self.write_message(f"Deploying {tile}/{pair} from {source} ({distance:.1f} m)", self.outputs_dir)
+            source_model_tile=source, source_model_distance=distance, source_metadata_path=candidates[source]))
         return results
 
-    def execute_tasks(self, overwrite: bool = False) -> list[dict]:
-        """Submit configurable batches across the available Dask worker threads."""
-
-        results = []
-        batch_size = self.model_config["xgb_tasks_per_batch"]
+    def execute_tasks(self, on_result=None) -> list[dict]:
+        """Refill the Dask queue whenever a running tile finishes."""
         total = len(self.task_configs)
-        stage = "MODEL TRAINING" if any(cfg.get("training_geoparquet") for cfg in self.task_configs) else "PREDICTION DEPLOYMENT"
-        for start in range(0, len(self.task_configs), batch_size):
-            jobs = [
-                dict(
-                    cfg,
-                    overwrite=overwrite,
-                    task_number=start + offset + 1,
-                    task_total=total,
-                )
-                for offset, cfg in enumerate(self.task_configs[start: start + batch_size])
-            ]
-            region = jobs[0]["region"]
-            self.write_message(
-                f'{region} | {stage}: submitting tasks {start + 1}-{start + len(jobs)}/{total}.',
-                OUTPUTS,
-            )
-            futures = self.client.map(_train_tile_task, jobs, pure=False)
-            try:
-                results.extend(self.client.gather(futures))
-                failed = sum(not result.get("ok", False) for result in results)
-                skipped = sum(result.get("ok", False) and bool(result.get("skipped", False)) for result in results)
-                self.write_message(
-                    f'{region} | {stage}: processed {len(results)}/{total} tasks ({len(results) - skipped - failed} completed, {skipped} skipped, {failed} not modeled).',
-                    OUTPUTS,
-                )
-            except Exception:
-                self.client.cancel(futures)
-                raise
-            finally:
-                for future in futures:
+        if not total:
+            return []
+        cfg = self.model_config
+        limit = min(total, cfg["xgb_tasks_per_batch"], cfg["xgb_workers"] * cfg["xgb_threads_per_worker"])
+        region = self.task_configs[0]["region"]
+        stage = "MODEL TRAINING" if self.task_configs[0]["training_geoparquet"] else "PREDICTION DEPLOYMENT"
+        self.write_message(f"{region} | {stage}: {total:,} tasks, up to {limit:,} in flight.", OUTPUTS)
+
+        remaining = iter(enumerate(self.task_configs))
+        completed = as_completed(loop=self.client.loop)
+        pending = {}
+        results = [None] * total
+        submitted = 0
+
+        def submit_next(index, task):
+            nonlocal submitted
+            job = dict(task, overwrite=self.overwrite)
+            future = self.client.submit(_train_tile_task, job, pure=False)
+            pending[future] = (index, job)
+            completed.add(future)
+            submitted += 1
+
+        try:
+            for _ in range(limit):
+                submit_next(*next(remaining))
+            for processed, future in enumerate(completed, 1):
+                index, job = pending.pop(future)
+                try:
+                    next_job = next(remaining, None)
+                    if next_job is not None:
+                        submit_next(*next_job)
+                    try:
+                        result = future.result()
+                    except Exception as exc:
+                        result = _failed_task_result(job, f"Dask worker failure: {type(exc).__name__}: {exc}")
+                    results[index] = result
+                    if on_result is not None:
+                        on_result(result)
+                finally:
                     future.release()
+                if processed % 250 == 0 or processed == total:
+                    self.write_message(
+                        f"{region} | {stage}: {submitted:,}/{total:,} submitted, "
+                        f"{processed:,} processed, {len(pending):,} in flight.",
+                        OUTPUTS,
+                    )
+        except Exception:
+            self.client.cancel(list(pending))
+            raise
+        finally:
+            for future in pending:
+                future.release()
         return results
 
-    def run(self, overwrite: bool | None = None) -> list[dict]:
+    def run(self) -> list[dict]:
         """Set up Dask, process ecoregions and always close the worker pool."""
 
         results = []
-        overwrite = self.model_config["overwrite"] if overwrite is None else overwrite
         try:
             cfg = self.model_config
             self.setup_dask(
@@ -1430,15 +1507,45 @@ class XGBoostModelingEngine(Engine):
                     OUTPUTS,
                 )
                 all_configs = self.task_configs
+                prediction_configs = [job for job in all_configs if job["prediction_geoparquet"]]
+                pending_predictions = {(job["tile_id"], job["pair"]) for job in prediction_configs}
+                pending_training = {}
+                reported = 0
+
+                def report_result(role, result):
+                    nonlocal reported
+                    key = (result["tile_id"], result["pair"])
+                    if role == "training" and key in pending_predictions:
+                        pending_training[key] = result
+                        return
+                    outcomes = {}
+                    if key in pending_training:
+                        outcomes["training"] = pending_training.pop(key)
+                    outcomes[role] = result
+                    reported += 1
+                    self.write_message(_format_tile_outcome(outcomes, reported, len(all_configs)), self.outputs_dir)
+
                 self.task_configs = [job for job in all_configs if job["training_geoparquet"]]
-                self.write_message(f"{eco_region} | STAGE 1/2: MODEL TRAINING — {len(self.task_configs)} tasks; fit local ensembles or reuse existing models.", OUTPUTS)
-                training_results = self.execute_tasks(overwrite)
+                training_results = self.execute_tasks(lambda row: report_result("training", row))
                 results.extend(training_results)
-                failed_training = {(row["tile_id"], row["pair"]) for row in training_results if not row.get("ok")}
-                self.write_message(f"{eco_region} | STAGE 2/2: PREDICTION DEPLOYMENT — assigning saved local models to prediction tiles.", OUTPUTS)
-                results.extend(self.prepare_deployment_tasks(all_configs, failed_training))
-                self.write_message(f"{eco_region} | PREDICTION DEPLOYMENT: {len(self.task_configs)} tasks; apply saved ensembles without training new models.", OUTPUTS)
-                results.extend(self.execute_tasks(overwrite))
+                failed_training = {(row["tile_id"], row["pair"]) for row in training_results if not row["ok"]}
+                if prediction_configs:
+                    self.write_message(
+                        f"{eco_region} | PREDICTION DEPLOYMENT: assigning models for {len(prediction_configs):,} tasks.",
+                        OUTPUTS,
+                    )
+                try:
+                    skipped_predictions = self.prepare_deployment_tasks(all_configs, failed_training)
+                except Exception as exc:
+                    for task in prediction_configs:
+                        job = dict(task, training_geoparquet=None, overwrite=self.overwrite)
+                        result = _failed_task_result(job, f"Deployment planning failed: {type(exc).__name__}: {exc}")
+                        report_result("prediction", result)
+                    raise
+                for result in skipped_predictions:
+                    report_result("prediction", result)
+                results.extend(skipped_predictions)
+                results.extend(self.execute_tasks(lambda row: report_result("prediction", row)))
             return results
         finally:
             self.cleanup_resources(OUTPUTS)
