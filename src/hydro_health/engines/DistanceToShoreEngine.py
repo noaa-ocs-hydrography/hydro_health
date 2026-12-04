@@ -62,11 +62,11 @@ def _get_worker_ecoregion_gdf(gdf_path: str) -> gpd.GeoDataFrame:
 def _trim_memory() -> None:
     """Force Linux glibc allocator to release unmanaged C-heap memory back to OS kernel."""
 
-    try:
-        libc = ctypes.CDLL("libc.so.6")
-        libc.malloc_trim(0)
-    except Exception:
-        pass
+    if _libc is not None:
+        try:
+            _libc.malloc_trim(0)
+        except Exception:
+            pass
 
 
 def _set_gdal_s3_options() -> None:
@@ -99,7 +99,7 @@ def _process_tile(param_inputs: list) -> dict:
     _set_gdal_s3_options()
     engine = DistanceToShoreEngine(param_lookup, data_type)
 
-    water_mask = None
+    water_mask_box: list[np.ndarray] = []
     distance_raster_path = None
     shoreline_vertices = None
     local_input_copy = None
@@ -130,14 +130,17 @@ def _process_tile(param_inputs: list) -> dict:
             GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES",
             GDAL_HTTP_MULTIPLEX="YES",
         ):
-            # Generate ocean mask directly inside shared tile_dir
-            water_mask, valid_cells = engine.build_ocean_mask(geotiff_path, ecoregion_gdf, tile_dir)
+            # Generate in-memory ocean mask directly from bathymetry
+            water_mask, raster_meta, valid_cells = engine.build_ocean_mask(geotiff_path, ecoregion_gdf)
 
             # Skip if pure land / no valid water
-            if valid_cells == 0:
-                if water_mask:
-                    pathlib.Path(water_mask).unlink(missing_ok=True)
+            if valid_cells == 0 or water_mask is None:
                 return {"status": "skipped", "file": geotiff_string}
+
+            # Wrap in a 1-element list so build_distance_to_shoreline can release the sole
+            # reference to the mask array as soon as KDTree queries finish
+            water_mask_box = [water_mask]
+            del water_mask
 
             if local_npy_path and pathlib.Path(local_npy_path).exists():
                 shoreline_vertices = np.load(local_npy_path, mmap_mode="r")
@@ -146,16 +149,14 @@ def _process_tile(param_inputs: list) -> dict:
 
             distance_raster_path = engine.build_distance_to_shoreline(
                 shoreline_vertices,
-                water_mask,
+                water_mask_box,
+                raster_meta,
                 tile_dir,
                 raster_stem,
             )
 
         del shoreline_vertices
         shoreline_vertices = None
-
-        pathlib.Path(water_mask).unlink(missing_ok=True)
-        water_mask = None
 
         if param_lookup['env'] == 'aws':
             engine.upload_file_to_s3(distance_raster_path, ecoregion, str(output_subfolder), output_prefix)
@@ -168,25 +169,22 @@ def _process_tile(param_inputs: list) -> dict:
         error_trace = traceback.format_exc()
         print(f"Error processing {geotiff_string}:\n{error_trace}")
 
-        if water_mask:
-            pathlib.Path(water_mask).unlink(missing_ok=True)
         if param_lookup['env'] == 'aws' and distance_raster_path:
             pathlib.Path(distance_raster_path).unlink(missing_ok=True)
 
         return {"status": "error", "file": geotiff_string, "error": error_trace}
     finally:
+        water_mask_box.clear()
         if local_input_copy:
             local_input_copy.unlink(missing_ok=True)
         del shoreline_vertices
         gc.collect()
         _trim_memory()
-        if _libc is not None:
-            _libc.malloc_trim(0)
 
 
 class DistanceToShoreEngine(Engine):
     """
-    Engine for generating clean prediction water masks, extracting shoreline vertices,
+    Engine for generating in-memory prediction water masks, extracting shoreline vertices,
     and calculating vector-to-point distance-to-shore rasters.
     """
 
@@ -334,27 +332,27 @@ class DistanceToShoreEngine(Engine):
     def build_distance_to_shoreline(
         self,
         shoreline_vertices: np.ndarray,
-        water_mask: pathlib.Path,
+        water_mask_box: list[np.ndarray],
+        raster_meta: dict,
         tile_folder: pathlib.Path,
         raster_filename: str,
     ) -> pathlib.Path:
         """Calculates exact distance to shoreline using progressively expanding spatial KDTree windows."""
 
-        with rasterio.open(str(water_mask)) as water_src:
-            water_data = water_src.read(1)
-            crs = water_src.crs
-            transform = water_src.transform
-            bounds = water_src.bounds
-            height, width = water_src.height, water_src.width
+        water_data = water_mask_box[0]
+        crs = raster_meta["crs"]
+        transform = raster_meta["transform"]
+        bounds = raster_meta["bounds"]
+        height, width = raster_meta["height"], raster_meta["width"]
 
-        dist_in_meters = np.full(water_data.shape, -9999.0, dtype=np.float32)
+        dist_in_meters = np.full((height, width), -9999.0, dtype=np.float32)
 
-        num_rows, num_cols = water_data.shape
+        num_rows, _ = water_data.shape
         step = 2000
         a, b, c = transform.a, transform.b, transform.c
         d, e, f = transform.d, transform.e, transform.f
 
-        # Start with a 5 km box; expand only if a water pixel's nearest point exceeds buffer_m
+        # Start with a 50 km box; expand only if a water pixel's nearest point exceeds buffer_m
         buffer_tiers = (50_000.0, 150_000.0, None)
 
         for idx, buffer_m in enumerate(buffer_tiers):
@@ -396,7 +394,9 @@ class DistanceToShoreEngine(Engine):
             if not needs_larger_buffer:
                 break
 
+        # Drop both local and caller references so water_mask RAM is freed before GDAL writes the GeoTIFF
         del water_data
+        water_mask_box.clear()
         gc.collect()
 
         profile = {
@@ -429,21 +429,13 @@ class DistanceToShoreEngine(Engine):
         self,
         raster_path: str | pathlib.Path,
         current_ecoregion_gdf: gpd.GeoDataFrame,
-        output_dir: str | pathlib.Path,
-    ) -> tuple:
-        """Creates a clean binary water mask in memory-safe row strips."""
+    ) -> tuple[np.ndarray | None, dict | None, int]:
+        """Creates an in-memory binary water mask in memory-safe row strips."""
 
         raster_path = pathlib.Path(raster_path)
-        tile_output_path = pathlib.Path(output_dir)
-        tile_output_path.mkdir(parents=True, exist_ok=True)
-
-        output_name = f"{raster_path.stem}_ocean_mask.tif"
-        output_file = tile_output_path / output_name
-
-        print(f"  - Creating water mask: {raster_path.name} -> {output_name}")
+        print(f"  - Creating in-memory water mask: {raster_path.name}")
 
         with rasterio.open(str(raster_path)) as src:
-            profile = src.profile.copy()
             src_crs = src.crs
 
             if src_crs and src_crs.is_geographic:
@@ -464,55 +456,55 @@ class DistanceToShoreEngine(Engine):
                 eco_proj = current_ecoregion_gdf[current_ecoregion_gdf.intersects(tile_poly)]
 
             if eco_proj.empty:
-                return None, 0
+                return None, None, 0
 
-            profile.update(
-                driver="GTiff",
-                dtype=rasterio.uint8,
-                count=1,
-                nodata=255,
-                compress="deflate",
-                tiled=True,
-            )
-
-            self.write_message(f'- writing ocean mask raster to: {output_file}', str(OUTPUTS))
+            water_mask = np.full((src.height, src.width), 255, dtype=np.uint8)
             valid_cells = 0
             strip_rows = 2048
 
-            with rasterio.open(output_file, "w", **profile) as dst:
-                for r_start in range(0, src.height, strip_rows):
-                    win_height = min(strip_rows, src.height - r_start)
-                    win = Window(0, r_start, src.width, win_height)
+            for r_start in range(0, src.height, strip_rows):
+                win_height = min(strip_rows, src.height - r_start)
+                win = Window(0, r_start, src.width, win_height)
 
-                    bathy_strip = src.read(1, window=win)
-                    mask_strip = np.full(bathy_strip.shape, 255, dtype=np.uint8)
+                bathy_strip = src.read(1, window=win)
+                mask_strip = water_mask[r_start : r_start + win_height, :]
 
-                    valid = np.isfinite(bathy_strip)
-                    if src.nodata is not None:
-                        valid &= (bathy_strip != src.nodata)
-                    valid &= (bathy_strip < 0)
-                    mask_strip[valid] = 1
-                    del bathy_strip, valid
+                valid = np.isfinite(bathy_strip)
+                if src.nodata is not None:
+                    valid &= (bathy_strip != src.nodata)
+                valid &= (bathy_strip < 0)
+                mask_strip[valid] = 1
+                del bathy_strip, valid
 
-                    boundary_strip = rasterize(
-                        shapes=eco_proj.geometry,
-                        out_shape=mask_strip.shape,
-                        transform=src.window_transform(win),
-                        fill=0,
-                        default_value=1,
-                        dtype=np.uint8,
-                    )
-                    mask_strip[boundary_strip == 0] = 255
-                    del boundary_strip
+                boundary_strip = rasterize(
+                    shapes=eco_proj.geometry,
+                    out_shape=mask_strip.shape,
+                    transform=src.window_transform(win),
+                    fill=0,
+                    default_value=1,
+                    dtype=np.uint8,
+                )
+                mask_strip[boundary_strip == 0] = 255
+                del boundary_strip
 
-                    valid_cells += int(np.count_nonzero(mask_strip == 1))
-                    dst.write(mask_strip, 1, window=win)
-                    del mask_strip
+                valid_cells += int(np.count_nonzero(mask_strip == 1))
 
-            gc.collect()
-            _trim_memory()
+            raster_meta = {
+                "crs": src_crs,
+                "transform": src.transform,
+                "bounds": bounds,
+                "height": src.height,
+                "width": src.width,
+            }
 
-        return str(output_file), valid_cells
+        gc.collect()
+        _trim_memory()
+
+        if valid_cells == 0:
+            del water_mask
+            return None, None, 0
+
+        return water_mask, raster_meta, valid_cells
 
     def filter_unprocessed_tiles(
         self,
@@ -599,7 +591,7 @@ class DistanceToShoreEngine(Engine):
             if 'ISS' not in raster.name
             and 'original' not in raster.parts
             and 'distance_to_shore' not in raster.parts
-            and not raster.name.lower().endswith(('_dts.tif', '_ocean_mask.tif'))
+            and not raster.name.lower().endswith('_dts.tif')
         ]
 
         print(f"- Discovered {len(raster_files)} local {self.data_type} file(s)")
@@ -630,7 +622,7 @@ class DistanceToShoreEngine(Engine):
                 for raw_path in raw_paths
                 if 'original' not in pathlib.PurePosixPath(raw_path).parts
                 and 'distance_to_shore' not in pathlib.PurePosixPath(raw_path).parts
-                and not raw_path.lower().endswith(('_dts.tif', '_ocean_mask.tif'))
+                and not raw_path.lower().endswith('_dts.tif')
             ]
 
         vsi_geotiff_paths = [
@@ -735,7 +727,6 @@ class DistanceToShoreEngine(Engine):
 
             print(f" - Submitting {len(param_inputs)} tiles to Dask cluster...")
 
-            # Keep a bounded set of in-flight futures (2 in-flight tasks max)
             batch_limit = 12
             task_iter = iter(param_inputs)
             in_flight = set()
