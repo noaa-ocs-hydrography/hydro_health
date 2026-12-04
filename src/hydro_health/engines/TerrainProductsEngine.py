@@ -1189,7 +1189,7 @@ class TerrainProductsEngine(Engine):
             self.prediction_output_dir.mkdir(parents=True, exist_ok=True)
 
     def _get_files_to_process(self) -> List[str]:
-        """Scans the directory and filters out invalid or 'iss' specific files."""
+        """Discover bathymetry inputs for terrain products, dictionaries, and reports."""
         potential_inputs = set()
         
         for ext in ["*.tif", "*.tiff", "*.TIF", "*.TIFF"]:
@@ -1203,7 +1203,14 @@ class TerrainProductsEngine(Engine):
 
         valid_files = []
         for f_str in list(potential_inputs):
-            fname = UPath(f_str).name.lower()
+            path = UPath(f_str)
+            if (
+                re.search(r"(?:^|_)dts(?:_|$)", path.stem, re.IGNORECASE)
+                or any(part.lower() == "dts" for part in path.parts[:-1])
+            ):
+                continue
+
+            fname = path.name.lower()
             if 'iss' in fname:
                 continue
                 

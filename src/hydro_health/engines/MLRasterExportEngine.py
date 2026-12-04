@@ -1,3 +1,4 @@
+from time import perf_counter
 import csv
 import textwrap
 import traceback
@@ -173,7 +174,7 @@ def _check_native_raster_values(source) -> None:
     raise ValueError("No valid raster values: all source cells are NoData, NaN or infinite")
 
 
-def _read_report_grid(uri: str, profile: dict, categorical: bool = False, clip_to_grid: bool = False) -> dict:
+def _read_report_grid(uri: str, profile: dict, categorical: bool = False, clip_to_grid: bool = False) -> tuple | None:
     """Aggregate every valid native pixel into the report grid, including narrow coastlines.
 
     Forward mapping prevents subpixel footprints disappearing in inverse resampling.
@@ -181,9 +182,8 @@ def _read_report_grid(uri: str, profile: dict, categorical: bool = False, clip_t
     """
 
     height, width = profile["height"], profile["width"]
-    size = height * width
-    sums = np.zeros(size, dtype="float64")
-    counts = np.zeros(size, dtype="uint64")
+    blocks = []
+    top, left, bottom, right = height, width, 0, 0
     votes = Counter()
     inverse = ~profile["transform"]
     with rasterio.open(_report_raster_path(uri), OVERVIEW_LEVEL="NONE") as source:
@@ -216,16 +216,31 @@ def _read_report_grid(uri: str, profile: dict, categorical: bool = False, clip_t
                     raise ValueError(f"{int((~inside).sum())} valid native pixels fall outside the mosaic grid or have invalid transformed coordinates")
                 cells = np.floor(rows).astype("int64") * width + np.floor(cols).astype("int64")
                 indices, groups, totals = np.unique(cells, return_inverse=True, return_counts=True)
-                sums[indices] += np.bincount(groups, weights=values)
-                counts[indices] += totals.astype("uint64")
+                if not indices.size:
+                    continue
+                tile_rows, tile_cols = np.divmod(indices, width)
+                top = min(top, int(tile_rows.min()))
+                left = min(left, int(tile_cols.min()))
+                bottom = max(bottom, int(tile_rows.max()) + 1)
+                right = max(right, int(tile_cols.max()) + 1)
+                blocks.append((indices, np.bincount(groups, weights=values), totals.astype("uint64")))
                 if categorical:
                     pairs, frequency = np.unique(np.column_stack((cells, values)), axis=0, return_counts=True)
                     votes.update({(int(cell), float(value)): int(n)
                                   for (cell, value), n in zip(pairs, frequency)})
-    if not clip_to_grid and not counts.any():
+    if not blocks:
+        if clip_to_grid:
+            return None
         raise ValueError("No valid raster values: all source cells are NoData, NaN or infinite")
-    return {"sums": sums.reshape(height, width), "counts": counts.reshape(height, width),
-            "votes": dict(votes) if categorical else None}
+    sums = np.zeros((bottom-top, right-left), dtype="float64")
+    counts = np.zeros(sums.shape, dtype="uint64")
+    for indices, block_sums, block_counts in blocks:
+        rows, cols = np.divmod(indices, width)
+        locations = (rows-top, cols-left)
+        sums[locations] += block_sums
+        counts[locations] += block_counts
+    return top, left, sums, counts, votes if categorical else None
+
 
 
 def _bounds_inside_grid(bounds, profile):
@@ -235,7 +250,7 @@ def _bounds_inside_grid(bounds, profile):
 
 
 def _read_mosaic_window(uri: str, profile: dict, categorical=False, clip_to_grid=True):
-    """Return native-pixel sums and counts for just the covered 500 m window."""
+    """Return native-pixel sums and counts for just the covered mosaic window."""
     with rasterio.open(_report_raster_path(uri), OVERVIEW_LEVEL="NONE") as src:
         if src.crs is None:
             raise ValueError(f"Missing CRS: {uri}")
@@ -286,12 +301,7 @@ def _read_mosaic_window(uri: str, profile: dict, categorical=False, clip_to_grid
             return int(y0), int(x0), sums, counts, votes
 
     # Reuse the exact per-pixel transformation for rotated or reprojected sources.
-    data = _read_report_grid(uri, profile, categorical, clip_to_grid)
-    rr, cc = np.nonzero(data["counts"])
-    if not rr.size:
-        return None
-    window = np.s_[rr.min():rr.max()+1, cc.min():cc.max()+1]
-    return int(rr.min()), int(cc.min()), data["sums"][window].copy(), data["counts"][window].copy(), data["votes"]
+    return _read_report_grid(uri, profile, categorical, clip_to_grid)
 
 
 def _read_report_tile(tile_id: str, uri: str | None, expected_path: str, profile: dict, categorical: bool, clip_to_grid: bool = False) -> tuple:
@@ -1547,7 +1557,6 @@ def _publish_outputs(files: list[tuple[str, str]], cfg: dict) -> None:
 def _export_tile_task(cfg: dict) -> dict:
     """Load, stage and publish one complete tile in an isolated Dask process."""
 
-    Engine.write_message_dask(f"Exporting {cfg['tile_id']} | {cfg['pair']}", cfg["log_dir"])
     try:
         if not cfg["overwrite"] and _existing_outputs(cfg):
             raise RasterExportDiagnostic(f"Outputs already exist for {cfg['tile_id']}, {cfg['pair']}; overwrite=False")
@@ -1597,14 +1606,12 @@ def _export_tile_task(cfg: dict) -> dict:
             published = dict(files)
             for result in results.values():
                 result["outputs"] = {key: published[path] for key, path in result["outputs"].items()}
-            Engine.write_message_dask(f"Successfully exported {cfg['region']}/{cfg['tile_id']} | {cfg['pair']}", cfg["log_dir"])
             return {"region": cfg["region"], "tile_id": cfg["tile_id"], "pair": cfg["pair"],
                     "status": "Exported", "notes": cfg.get("_export_notes", []), "details": {"input_checks": cfg.get("_input_audit", {}),
                     "extrapolation_source": cfg.get("_range_source"),
                     "optional_outputs_not_supplied": {role: result.get("skipped", []) for role, result in results.items()}},
                     "results": results, "visual_outputs": [published[path] for path in visuals]}
     except RasterExportDiagnostic as exc:
-        Engine.write_message_dask(f"Skipping raster export for {cfg['region']}/{cfg['tile_id']} | {cfg['pair']}: {exc}", cfg["log_dir"])
         return {"region": cfg["region"], "tile_id": cfg["tile_id"], "pair": cfg["pair"],
                 "skipped": True, "status": "Skipped", "category": exc.category, "details": exc.details,
                 "reason": str(exc), "results": {}, "visual_outputs": []}
@@ -1613,7 +1620,6 @@ def _export_tile_task(cfg: dict) -> dict:
                    "input_checks": cfg.get("_input_audit", {}),
                    "training_summary": cfg["training_summary"], "prediction_summary": cfg["prediction_summary"]}
         reason = f"{type(exc).__name__}: {exc}"
-        Engine.write_message_dask(f"Raster export failed for {cfg['region']}/{cfg['tile_id']} | {cfg['pair']}: {reason}\n{details['traceback']}", cfg["log_dir"])
         return {"region": cfg["region"], "tile_id": cfg["tile_id"], "pair": cfg["pair"],
                 "skipped": True, "status": "Skipped", "category": "Export exception", "details": details,
                 "reason": reason, "results": {}, "visual_outputs": []}
@@ -1623,7 +1629,12 @@ def _export_tile_task(cfg: dict) -> dict:
 class MLRasterExportEngine(Engine):
     """Export model summaries as COGs and diagnostic plots for each ecoregion."""
 
-    def __init__(self, param_lookup: dict, output_prefix: str | bool = False) -> None:
+    def __init__(
+        self,
+        param_lookup: dict,
+        output_prefix: str | bool = False,
+        overwrite_bluetopo_mosaics: bool = False,
+    ) -> None:
         """Initialize shared engine state and raster-export settings."""
 
         super().__init__()
@@ -1640,12 +1651,14 @@ class MLRasterExportEngine(Engine):
             "raster_workers": 16,
             "raster_threads_per_worker": 2,  # 16 workers x 2 threads = 32 jobs in flight.
             "create_mosaics": True,  # False skips regional mosaics and their PDFs; tile diagnostics remain enabled.
+            "overwrite_bluetopo_mosaics": overwrite_bluetopo_mosaics,  # False builds only missing outputs.
             "mosaic_report": True, "report_max_dimension": 1600,
+            "mosaic_resolution_m": 100,
             "report_progress_interval": 250,  # Log aggregate progress every 250 files, including skipped tiles.
             "report_basemap_service": "https://services.arcgisonline.com/arcgis/rest/services/Canvas/World_Light_Gray_Base/MapServer",
             "report_basemap_reference_service": "https://services.arcgisonline.com/arcgis/rest/services/Canvas/World_Light_Gray_Reference/MapServer",
             "report_basemap_timeout": 20,
-            "memory_limit": "4GB", "raster_processes": True,
+            "memory_limit": "4.5GB", "raster_processes": True,
             "plot_max_dimension": 1000, "plot_max_points": 50000,
             "raster_config": {
                 "nodata": self.nodata_value, "compress": "DEFLATE", "blocksize": 512,
@@ -1655,7 +1668,7 @@ class MLRasterExportEngine(Engine):
         }
         if self.settings["raster_processes"] is not True:
             raise ValueError("Raster export requires process workers")
-        for key in ("report_progress_interval", "raster_workers", "raster_threads_per_worker", "plot_max_dimension", "plot_max_points", "report_max_dimension", "report_basemap_timeout"):
+        for key in ("report_progress_interval", "raster_workers", "raster_threads_per_worker", "plot_max_dimension", "plot_max_points", "report_max_dimension", "mosaic_resolution_m", "report_basemap_timeout"):
             value = self.settings[key]
             if isinstance(value, bool) or int(value) != value or value < 1:
                 raise ValueError(f"{key} must be a positive integer")
@@ -1758,11 +1771,11 @@ class MLRasterExportEngine(Engine):
             raise ValueError("Tile grid needs a CRS and the configured tile ID column")
         return grid.to_crs(self.target_crs)
 
-    def prepare_tasks(self, region: str, grid: gpd.GeoDataFrame) -> Iterator[dict]:
-        """Prepare each job only when the bounded submission queue requests it."""
+    def collect_export_candidates(self) -> list[tuple[UPath, str, str]]:
+        """Count the selected tile/year pairs before submitting raster jobs."""
+
         seen = set()
-        self.report_candidates = {}
-        self.report_skip_reasons = {}
+        candidates = []
         for training_file in self.collect_training_files():
             match = re.fullmatch(r"LOCAL_training_summary_(\d{4}_\d{4})\.geoparquet", training_file.name)
             if match is None:
@@ -1770,31 +1783,40 @@ class MLRasterExportEngine(Engine):
             tile_id, pair = training_file.parent.parent.name, match[1]
             if (self.settings["tile_id"] and tile_id != self.settings["tile_id"]) or (self.settings["pair"] and pair != self.settings["pair"]):
                 continue
-            self.report_candidates.setdefault(pair, set()).add(tile_id)
             if (tile_id, pair) in seen:
                 raise ValueError(f"Duplicate model summaries for {tile_id}, {pair}")
             if int(pair[:4]) >= int(pair[5:]):
                 raise ValueError(f"Year pair must be increasing: {pair}")
             seen.add((tile_id, pair))
+            self.report_candidates.setdefault(pair, set()).add(tile_id)
+            candidates.append((training_file, tile_id, pair))
+        return candidates
+
+    def prepare_tasks(self, region: str, grid: gpd.GeoDataFrame,
+                      candidates: list[tuple[UPath, str, str]]) -> Iterator[dict]:
+        """Prepare each job as capacity becomes available."""
+
+        for training_file, tile_id, pair in candidates:
             selected = grid.loc[grid[self.settings["tile_id_column"]].astype(str) == tile_id]
+            prep_skip_reason = None
             if len(selected) != 1:
-                reason = f"Expected one official polygon for {tile_id}; found {len(selected)}"
-                self.report_skip_reasons[tile_id, pair] = reason
-                self.write_message(f"Skipping raster export for {region}/{tile_id}, pair {pair}: {reason}.", OUTPUTS)
-                continue
-            try:
-                geom = selected.geometry.iloc[0]
-                if geom is None:
-                    raise ValueError("Missing geometry")
-                if geom.is_empty:
-                    raise ValueError("Empty geometry")
-                if geom.geom_type not in ("Polygon", "MultiPolygon"):
-                    raise ValueError(f"Expected Polygon or MultiPolygon; got {geom.geom_type}")
-                if not geom.is_valid:
-                    raise ValueError(explain_validity(geom))
-            except (ValueError, ShapelyError) as exc:
-                self.report_skip_reasons[tile_id, pair] = f"Invalid official tile polygon: {exc}"
-                self.write_message(f"Skipping raster export for {region}/{tile_id}, pair {pair}: invalid official tile polygon ({exc}).", OUTPUTS)
+                prep_skip_reason = f"Expected one official polygon for {tile_id}; found {len(selected)}"
+            else:
+                try:
+                    geom = selected.geometry.iloc[0]
+                    if geom is None:
+                        raise ValueError("Missing geometry")
+                    if geom.is_empty:
+                        raise ValueError("Empty geometry")
+                    if geom.geom_type not in ("Polygon", "MultiPolygon"):
+                        raise ValueError(f"Expected Polygon or MultiPolygon; got {geom.geom_type}")
+                    if not geom.is_valid:
+                        raise ValueError(explain_validity(geom))
+                except (ValueError, ShapelyError) as exc:
+                    prep_skip_reason = f"Invalid official tile polygon: {exc}"
+            if prep_skip_reason is not None:
+                self.report_skip_reasons[tile_id, pair] = prep_skip_reason
+                yield dict(region=region, tile_id=tile_id, pair=pair, prep_skip_reason=prep_skip_reason)
                 continue
             model_train = training_file.parent
             model_pred = self.model_out_dir / tile_id / "Prediction"
@@ -1820,7 +1842,7 @@ class MLRasterExportEngine(Engine):
                 "legacy_survey_year_offset": self.settings["legacy_survey_year_offset"],
                 "plot_max_dimension": self.settings["plot_max_dimension"],
                 "plot_max_points": self.settings["plot_max_points"],
-                "raster_config": self.settings["raster_config"], "log_dir": str(self.outputs_dir),
+                "raster_config": self.settings["raster_config"],
             }
 
     def render_tile_dataset_coverage(self, pdf: PdfPages, region: str, tile: str) -> None:
@@ -2091,11 +2113,13 @@ class MLRasterExportEngine(Engine):
                 match = re.fullmatch(rf"ML_ready_{role}_(\d{{4}}_\d{{4}})\.geoparquet", path.name)
                 if match:
                     pairs.add(match[1])
-        destination = self.raster_out_dir / "mosaic_report" / f"{region}_{tile}_diagnostics.pdf"
+        created = datetime.now(ZoneInfo("America/New_York"))
+        destination = self.raster_out_dir / "mosaic_report" / f"{region}_{tile}_diagnostics_{created:%Y%m%d}.pdf"
         self.write_message(f"Creating tile diagnostic PDF: {destination} ({len(pairs)} year pairs).", OUTPUTS)
         with tempfile.TemporaryDirectory(prefix="hh_tile_diagnostic_") as tmp:
             local = Path(tmp) / destination.name
             with _PLOT_LOCK, PdfPages(local) as pdf:
+                pdf.infodict()["CreationDate"] = created
                 self.render_tile_dataset_coverage(pdf, region, tile)
                 if not pairs:
                     fig = plt.figure(figsize=(11.7, 8.3))
@@ -2134,15 +2158,77 @@ class MLRasterExportEngine(Engine):
         self.write_message(f"Published tile diagnostic PDF: {destination}", OUTPUTS)
         return str(destination)
 
+    def _publish_tile_diagnostic(self, eco_region):
+        try:
+            diagnostic = self.generate_tile_diagnostic_report(eco_region)
+            if diagnostic:
+                self.mosaic_reports.append(diagnostic)
+        except Exception as exc:
+            self.write_message(f"Tile diagnostic report failed for {eco_region}: {type(exc).__name__}: {exc}", OUTPUTS)
+
+    def _generate_land_ocean_mask(self, depth_path: UPath, mask_path: UPath) -> None:
+        """Classify valid depth cells on the original BlueTopo mosaic grid."""
+
+        if mask_path.exists() and not self.settings["overwrite_bluetopo_mosaics"]:
+            self.write_message(f"Keeping existing BlueTopo mask: {mask_path}", OUTPUTS)
+            return
+        if not depth_path.exists():
+            self.write_message(f"Skipping {mask_path.name}: missing BlueTopo depth mosaic {depth_path}", OUTPUTS)
+            return
+
+        mask_nodata = -9999
+        with tempfile.TemporaryDirectory(prefix="hh_land_ocean_mask_") as tmp:
+            local = Path(tmp) / mask_path.name
+            with rasterio.open(_report_raster_path(str(depth_path))) as depth:
+                profile = dict(depth.profile, driver="GTiff", count=1, dtype="int16", nodata=mask_nodata)
+                with rasterio.open(local, "w", **profile) as output:
+                    for _, window in depth.block_windows(1):
+                        data = depth.read(1, window=window, masked=True)
+                        values = data.data
+                        valid = ~np.ma.getmaskarray(data) & np.isfinite(values)
+                        if depth.nodata is not None:
+                            valid &= values != depth.nodata
+                        mask = (values < 0).astype("int16")
+                        mask[~valid] = mask_nodata
+                        output.write(mask, 1, window=window)
+            _copy_file(str(local), str(mask_path))
+        self.write_message(f"SAVED MOSAIC: {mask_path}", OUTPUTS)
+
     def generate_bluetopo_mosaics(self, profile: dict, read_limit: int) -> None:
-        pattern = re.compile(r"BlueTopo_[A-Za-z0-9]+_[0-9]{8}(?:_(distance_from_shore|survey_end_date))?\.tiff?", re.I)
-        sources = {"depth": [], "distance_from_shore": [], "survey_end_date": []}
-        for path in self.prediction_output_dir.iterdir():
-            match = pattern.fullmatch(path.name)
-            if match:
-                sources[(match.group(1) or "depth").lower()].append(path)
         destination = self.raster_out_dir / "mosaic_report"
-        destination.mkdir(parents=True, exist_ok=True)
+        resolution_suffix = f'{self.settings["mosaic_resolution_m"]}m'
+        overwrite = self.settings["overwrite_bluetopo_mosaics"]
+        products = {
+            product: destination / f"MOSAIC_BlueTopo_{product}_{resolution_suffix}.tif"
+            for product in ("depth", "survey_end_date", "distance_from_shore")
+        }
+        mask_path = destination / f"land_ocean_mask_{resolution_suffix}.tif"
+        pending_products = {}
+        for product, path in products.items():
+            if overwrite or not path.exists():
+                pending_products[product] = path
+            else:
+                self.write_message(f"Keeping existing BlueTopo mosaic: {path}", OUTPUTS)
+
+        if "depth" not in pending_products:
+            self._generate_land_ocean_mask(products["depth"], mask_path)
+        if not pending_products:
+            return
+
+        self.write_message(
+            f"Starting BlueTopo mosaics: listing {self.prediction_output_dir}; "
+            f"up to {read_limit} TIFF reads in flight.", OUTPUTS)
+        pattern = re.compile(r"BlueTopo_[A-Za-z0-9]+_[0-9]{8}(?:_(distance_from_shore|survey_end_date))?\.tiff?", re.I)
+        sources = {product: [] for product in pending_products}
+        try:
+            for path in self.prediction_output_dir.iterdir():
+                match = pattern.fullmatch(path.name)
+                if match:
+                    product = (match.group(1) or "depth").lower()
+                    if product in sources:
+                        sources[product].append(path)
+        except FileNotFoundError:
+            self.write_message(f"BlueTopo input directory not found: {self.prediction_output_dir}", OUTPUTS)
         shape = (profile["height"], profile["width"])
         if any(sources.values()):
             configured = str(get_config_item("SHARED", "MASTER_GRIDS"))
@@ -2156,16 +2242,19 @@ class MLRasterExportEngine(Engine):
             inside = geometry_mask(polygons, out_shape=shape, transform=profile["transform"],
                                    invert=True, all_touched=False)
         for product, paths in sources.items():
+            path_out = pending_products[product]
             if not paths:
                 self.write_message(f"No BlueTopo {product} files in {self.prediction_output_dir}", OUTPUTS)
+                if product == "depth":
+                    self._generate_land_ocean_mask(path_out, mask_path)
                 continue
             is_date = product == "survey_end_date"
             date_votes = Counter()
-            sums = np.zeros(shape, dtype="float64")
+            sums = None if is_date else np.zeros(shape, dtype="float64")
             counts = np.zeros(shape, dtype="uint64")
             paths_iter = iter(enumerate(sorted(paths, key=str), 1))
             completed = as_completed([])
-            pending = set()
+            pending = {}
 
             def submit_next():
                 item = next(paths_iter, None)
@@ -2174,7 +2263,7 @@ class MLRasterExportEngine(Engine):
                 index, path = item
                 self.write_message(f"Submitting BlueTopo {product} {index}/{len(paths)}: {path}", OUTPUTS)
                 future = self.client.submit(_read_mosaic_window, str(path), profile, categorical=is_date, pure=False)
-                pending.add(future)
+                pending[future] = (path.name, perf_counter())
                 completed.add(future)
 
             try:
@@ -2182,7 +2271,8 @@ class MLRasterExportEngine(Engine):
                     submit_next()
                 for future in completed:
                     data = future.result()
-                    pending.remove(future)
+                    filename, started = pending.pop(future)
+                    self.write_message(f"Completed BlueTopo {product}: {filename} in {perf_counter()-started:.1f}s", OUTPUTS)
                     future.release()
                     submit_next()
                     if data is not None:
@@ -2208,22 +2298,20 @@ class MLRasterExportEngine(Engine):
                         result.flat[cell] = value
             else:
                 np.divide(sums, counts, out=result, where=(counts > 0) & inside)
-            name = f"MOSAIC_BlueTopo_{product}.tif"
             with tempfile.TemporaryDirectory() as tmp:
-                local = Path(tmp) / name
+                local = Path(tmp) / path_out.name
                 with rasterio.open(local, "w", **dict(profile, dtype=result.dtype.name)) as output:
                     output.write(result, 1)
-                _copy_file(str(local), str(destination / name))
-            self.write_message(f"SAVED MOSAIC: {destination / name}", OUTPUTS)
+                _copy_file(str(local), str(path_out))
+            self.write_message(f"SAVED MOSAIC: {path_out}", OUTPUTS)
+            if product == "depth":
+                self._generate_land_ocean_mask(path_out, mask_path)
 
     def generate_mosaic_report(self, region: str, records: list[dict]) -> list[str]:
         """Build one PDF per role and variable, covering all year pairs."""
 
-        if not self.settings["create_mosaics"] or not self.settings["mosaic_report"]:
-            self.write_message(f"{region}: regional mosaics and mosaic PDFs disabled; skipping mosaic generation.", OUTPUTS)
-            return []
+        create_model_mosaics = self.settings["create_mosaics"] and self.settings["mosaic_report"]
         read_limit = self.settings["raster_workers"] * self.settings["raster_threads_per_worker"]
-        self.write_message(f"Starting BlueTopo mosaics for {region}: listing {self.prediction_output_dir}; up to {read_limit} TIFF reads in flight.", OUTPUTS)
         meta = self.template_metadata
         extent = rasterio.transform.array_bounds(meta["height"], meta["width"], meta["transform"])
         # Use the existing template extent; no preliminary source-TIFF bounds scan.
@@ -2232,14 +2320,20 @@ class MLRasterExportEngine(Engine):
         if not grid_crs.is_projected:
             grid_crs = rasterio.crs.CRS.from_epsg(6933)
             left, bottom, right, top = transform_bounds(meta["crs"], grid_crs, *extent)
-        pixel_x = pixel_y = 500.0 / grid_crs.linear_units_factor[1]
+        resolution_m = self.settings["mosaic_resolution_m"]
+        resolution_suffix = f"{resolution_m}m"
+        pixel_x = pixel_y = resolution_m / grid_crs.linear_units_factor[1]
         height = max(1, math.ceil((top-bottom) / pixel_y))
         width = max(1, math.ceil((right-left) / pixel_x))
         transform = Affine(pixel_x, 0, left, 0, -pixel_y, top)
         profile = dict(driver="GTiff", count=1, dtype="float32", crs=grid_crs.to_string(), transform=transform,
                        width=width, height=height, nodata=self.nodata_value, compress="DEFLATE", tiled=True,
                        blockxsize=256, blockysize=256)
+        self.write_message(f"MOSAIC GRID {region}: {width:,} x {height:,} at {resolution_m} m in {grid_crs}", OUTPUTS)
         self.generate_bluetopo_mosaics(profile, read_limit)
+        self._publish_tile_diagnostic(region)
+        if not create_model_mosaics:
+            return []
         candidates = {pair: set(tiles) for pair, tiles in self.report_candidates.items()}
         available = {}
         columns = {stem: column for column, stem in PRED_PRODUCTS.items()}
@@ -2291,18 +2385,20 @@ class MLRasterExportEngine(Engine):
             report_groups = [(role, column, products)
                              for role, products in (("prediction", PRED_PRODUCTS),)
                              for column in products if (role, column) not in excluded_reports]
+            report_groups.sort(key=lambda group: group[1] != "mean_predicted_change")
+            year_pairs = sorted(candidates.items())
             for variable_number, (role, column, products) in enumerate(report_groups, 1):
                 variable_entries, ranges = [], {}
                 report_name = f"{region}_mosaic_report_{role}_{column}.pdf"
                 scale_key = f"{role}/{column}"
                 self.write_message(f"Preparing report {variable_number}/{len(report_groups)}: {region}/{role}/{column}; all year pairs. PDF destination: {destination / report_name}", OUTPUTS)
-                for pair, tiles in sorted(candidates.items()):
+                for pair, tiles in year_pairs:
                     title, family, units = REPORT_PRODUCTS[column]
                     name = (f"MOSAIC_prediction_UC_SD_t1_{pair}"
                             if column == "uncertainty_sd_bathy_t1"
                             else f"MOSAIC_{column}_{pair}")
                     entry = dict(pair=pair, role=role, column=column, included_tiles=[], skipped_tiles=[],
-                                 data_path=f"{name}.tif")
+                                 data_path=f"{name}_{resolution_suffix}.tif")
                     mosaic = np.ma.masked_all((height, width), dtype="float32")
                     mosaic_sums = np.zeros((height, width), dtype="float64")
                     mosaic_counts = np.zeros((height, width), dtype="uint64")
@@ -2466,82 +2562,87 @@ class MLRasterExportEngine(Engine):
         return results
 
 
-    def execute_tasks(self) -> list[dict]:
-        """Use inherited self.overwrite, with jobs bounded by worker/thread capacity."""
+    def execute_tasks(self, jobs: Iterator[dict], total: int) -> list[dict]:
+        """Log one result per tile/year pair and keep Dask submissions bounded."""
 
-        self.write_message(f"Raster export: overwrite={self.overwrite}; existing tile outputs will be {'replaced' if self.overwrite else 'skipped'}. Final variable PDFs will always be replaced.", OUTPUTS)
-        jobs = iter(self.task_configs)
         limit = self.settings["raster_workers"] * self.settings["raster_threads_per_worker"]
-        pending = set()
-        job_by_future = {}
+        pending = {}
         completed = as_completed([])
         records = []
-        submitted = exported = skipped = 0
+        exported = skipped = 0
+        self.write_message(
+            f"Raster export: {total:,} tile/year pairs | overwrite={self.overwrite} "
+            f"| up to {limit} jobs in flight.", OUTPUTS)
+
+        def log_result(record: dict) -> None:
+            nonlocal exported, skipped
+            records.append(record)
+            info = []
+            if record.get("skipped", False):
+                skipped += 1
+                info.append(f"Skipped ({record.get('category', 'Raster export problem')})")
+                info.extend(_concise_export_problems(record))
+            else:
+                exported += 1
+                raster_count = sum(len(result["outputs"]) for result in record["results"].values())
+                info.append(f"Exported {raster_count} TIFF(s) and {len(record['visual_outputs'])} diagnostic plot(s)")
+            info.extend(record.get("notes", []))
+            details = " | ".join(" ".join(part.split()) for part in info)
+            self.write_message(
+                f"Raster export: {len(records):,} of {total:,} processed "
+                f"({exported:,} exported, {skipped:,} skipped) "
+                f"| {record['region']}/{record['tile_id']} | {record['pair']} | {details} "
+                f"| {len(pending)}/{limit} in flight", OUTPUTS)
 
         def submit_next() -> bool:
-            nonlocal submitted
-            cfg = next(jobs, None)
-            if cfg is None:
-                return False
-            job = dict(cfg, overwrite=self.overwrite)
-            future = self.client.submit(_export_tile_task, job, pure=False)
-            pending.add(future)
-            job_by_future[future] = job
-            completed.add(future)
-            submitted += 1
-            return True
+            for cfg in jobs:
+                if "prep_skip_reason" in cfg:
+                    reason = cfg["prep_skip_reason"]
+                    log_result(dict(region=cfg["region"], tile_id=cfg["tile_id"], pair=cfg["pair"],
+                                    skipped=True, status="Skipped", category=_export_problem_category(reason),
+                                    reason=reason, results={}, visual_outputs=[]))
+                    continue
+                job = dict(cfg, overwrite=self.overwrite)
+                future = self.client.submit(_export_tile_task, job, pure=False)
+                pending[future] = job
+                completed.add(future)
+                return True
+            return False
 
         try:
             for _ in range(limit):
                 if not submit_next():
                     break
-                if submitted == 1:
-                    self.write_message(f"Raster export: first job submitted; discovering more (in-flight limit {limit}).", OUTPUTS)
-            self.write_message(f"Raster export: submitted {submitted}; in flight {len(pending)}/{limit}. More jobs are discovered as slots open.", OUTPUTS)
             for future in completed:
-                pending.remove(future)
+                cfg = pending.pop(future)
                 try:
                     record = future.result()
                 except Exception as exc:
-                    cfg = job_by_future[future]
                     reason = f"{type(exc).__name__}: {exc}"
-                    self.write_message(f"Export worker failed for {cfg['region']}/{cfg['tile_id']} | {cfg['pair']}: {reason}", OUTPUTS)
                     record = dict(region=cfg["region"], tile_id=cfg["tile_id"], pair=cfg["pair"],
                                   skipped=True, status="Skipped", category="Worker failure", reason=reason,
                                   details={"traceback": traceback.format_exc()}, results={}, visual_outputs=[])
                 finally:
-                    job_by_future.pop(future, None)
                     future.release()
-                records.append(record)
-                for note in record.get("notes", []):
-                    self.write_message(f"EXPORT NOTE {record['region']}/{record['tile_id']} | {record['pair']}: {note}", OUTPUTS)
-                if record.get("skipped", False):
-                    skipped += 1
-                    reason = "; ".join(" ".join(problem.split()) for problem in _concise_export_problems(record))
-                    self.write_message(f"SKIPPED {record['region']}/{record['tile_id']} | {record['pair']} | {record.get('category', 'Raster export problem')}: {reason}", OUTPUTS)
-                else:
-                    exported += 1
+                log_result(record)
                 submit_next()
-                self.write_message(f"Raster export: processed {len(records)} ({exported} completed, {skipped} skipped); submitted {submitted}; in flight {len(pending)}/{limit}.", OUTPUTS)
         except BaseException:
             self.client.cancel(list(pending))
             raise
         finally:
             for future in pending:
                 future.release()
-        self.write_message(f"Raster export finished: {len(records)} total ({exported} completed, {skipped} skipped).", OUTPUTS)
         return records
 
     def run(self) -> list[dict]:
         """Build reports from existing TIFFs, optionally creating model exports first."""
 
         records = []
+        settings = self.settings
         try:
-            settings = self.settings
-            if settings["create_model_tifs"] or (settings["create_mosaics"] and settings["mosaic_report"]) or settings["diagnostic_tile_id"]:
-                self.setup_dask(self.param_lookup["env"], processes=settings["raster_processes"],
-                                n_workers=settings["raster_workers"], threads_per_worker=settings["raster_threads_per_worker"],
-                                memory_limit=settings["memory_limit"])
+            self.setup_dask(self.param_lookup["env"], processes=settings["raster_processes"],
+                            n_workers=settings["raster_workers"], threads_per_worker=settings["raster_threads_per_worker"],
+                            memory_limit=settings["memory_limit"])
             for eco_region in self.param_lookup["eco_regions"].value:
                 self._resolve_paths(eco_region)
                 self.template_metadata = self.load_template_metadata()
@@ -2550,18 +2651,13 @@ class MLRasterExportEngine(Engine):
                 region_records = []
                 if settings["create_model_tifs"]:
                     grid = self.load_tile_grid()
-                    self.task_configs = self.prepare_tasks(eco_region, grid)
-                    self.write_message(f"Discovering and submitting raster exports incrementally for {eco_region}; at most {settings['raster_workers'] * settings['raster_threads_per_worker']} jobs in flight.", OUTPUTS)
-                    region_records = self.execute_tasks()
+                    self.write_message(f"Inventorying raster export tile/year pairs for {eco_region}.", OUTPUTS)
+                    candidates = self.collect_export_candidates()
+                    jobs = self.prepare_tasks(eco_region, grid, candidates)
+                    region_records = self.execute_tasks(jobs, len(candidates))
                     records.extend(region_records)
                 else:
                     self.write_message(f"{eco_region}: create_model_tifs={self.overwrite}; skipping model TIFF creation and building the PDF from existing TIFFs.", OUTPUTS)
-                try:
-                    diagnostic = self.generate_tile_diagnostic_report(eco_region)
-                    if diagnostic:
-                        self.mosaic_reports.append(diagnostic)
-                except Exception as exc:
-                    self.write_message(f"Tile diagnostic report failed for {eco_region}: {type(exc).__name__}: {exc}", OUTPUTS)
                 try:
                     reports = self.generate_mosaic_report(eco_region, region_records)
                     self.mosaic_reports.extend(reports)
@@ -2569,5 +2665,4 @@ class MLRasterExportEngine(Engine):
                     self.write_message(f"Mosaic report failed for {eco_region}: {type(exc).__name__}: {exc}", OUTPUTS)
             return records
         finally:
-            if self.settings["create_model_tifs"] or (self.settings["create_mosaics"] and self.settings["mosaic_report"]) or self.settings["diagnostic_tile_id"]:
-                self.cleanup_resources(OUTPUTS)
+            self.cleanup_resources(OUTPUTS)

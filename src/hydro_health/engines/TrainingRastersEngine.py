@@ -139,7 +139,8 @@ def _process_training_raster(params: list) -> None:
         total_count,
         is_aws,
         local_tmp_dir_str,
-    ), overwrite = params
+        overwrite,
+    ) = params
 
     raster_name = pathlib.Path(raster_path).name.lower()
     open_path = str(raster_path)

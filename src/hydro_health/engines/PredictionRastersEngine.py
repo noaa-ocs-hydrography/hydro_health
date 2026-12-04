@@ -12,6 +12,7 @@ import geopandas as gpd
 import rasterio
 import s3fs
 from pathlib import Path
+from dask.distributed import as_completed
 from osgeo import gdal
 from scipy.ndimage import uniform_filter
 from rasterio.warp import transform_bounds
@@ -230,12 +231,13 @@ def _prepare_prediction_raster(params: list) -> tuple | None:
     return size_bytes, (raster_path, output_path, cutline_path, is_aws, target_crs, target_res, local_tmp_dir)
 
 
-def _process_prediction_raster(params: tuple, file_number: int, total_files: int) -> None:
-    """Warp one eligible prediction raster and log its position in the batch."""
+def _process_prediction_raster(params: tuple, file_number: int, total_files: int) -> tuple[str, bool]:
+    """Warp one raster and return its output name and write status."""
     raster_path, output_path, cutline_path, is_aws, target_crs, target_res, local_tmp_dir = params
     raster_name = pathlib.Path(raster_path).name.lower()
+    output_name = pathlib.Path(output_path).name
     Engine.write_message_dask(
-        f"[{file_number:,}/{total_files:,}] Executing warp on {raster_name}", OUTPUTS
+        f"[Task {file_number:,}/{total_files:,}] Executing warp on {raster_name}", OUTPUTS
     )
     is_tsm = "tsm" in raster_name or "strength" in raster_name
 
@@ -253,8 +255,11 @@ def _process_prediction_raster(params: tuple, file_number: int, total_files: int
             )
     except Exception as e:
         Engine.write_message_dask(f"[ERROR] Unexpected failure during _warp_to_cutline for {raster_name}: {e}", OUTPUTS)
+        return output_name, False
     finally:
         gc.collect()
+
+    return output_name, True
 
 
 class PredictionRastersEngine(Engine):
@@ -403,7 +408,7 @@ class PredictionRastersEngine(Engine):
         self.write_message("Initializing Cluster and Processing Masks", OUTPUTS)
         
         try:
-            self.setup_dask(self.env, n_workers=10, threads_per_worker=2, memory_limit="6GB")
+            self.setup_dask(self.env, n_workers=12, threads_per_worker=1, memory_limit="10GB")
             
             regions = self.param_lookup.get('eco_regions', [])
             if not isinstance(regions, list):
@@ -416,7 +421,7 @@ class PredictionRastersEngine(Engine):
 
                 self._resolve_paths(region_str)
                 mask_pred_bounds, pred_cutline_path = self.prepare_spatial_masks(region_str)
-                priority_sources = ("bluetopo", "lidar")
+                priority_sources = ("tsm", "hurricane", "sediment")
                 remaining_sources = tuple(
                     name for name in self.preprocessed_subdirs if name not in priority_sources
                 )
@@ -459,7 +464,16 @@ class PredictionRastersEngine(Engine):
                             )
                             for number, params in enumerate(warp_params, start=1)
                         ]
-                        self.client.gather(futures)
+                        outputs_written = 0
+                        completed_tasks = as_completed(futures, with_results=True)
+                        for finished, (_, (output_name, written)) in enumerate(completed_tasks, start=1):
+                            outputs_written += written
+                            status = "Wrote" if written else "Failed to write"
+                            self.write_message(
+                                f"[{finished:,}/{total_files:,} finished | "
+                                f"{outputs_written:,}/{total_files:,} written] {status} {output_name}",
+                                OUTPUTS,
+                            )
 
                 self.write_message(f"--- Finished Ecoregion: {region_str} ---", OUTPUTS)
                 self.write_message(self.log_system_metrics(), OUTPUTS)
@@ -467,3 +481,4 @@ class PredictionRastersEngine(Engine):
         finally:
             self.write_message("Processing Complete. Shutting down Dask cluster to free memory.", OUTPUTS)
             self.cleanup_resources(OUTPUTS)
+            

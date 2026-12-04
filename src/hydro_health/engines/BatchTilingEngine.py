@@ -4,7 +4,6 @@ import os
 import re
 import uuid
 import shutil
-import logging
 import pathlib
 import tempfile
 from functools import lru_cache
@@ -12,6 +11,7 @@ import pandas as pd
 import numpy as np
 import s3fs
 import pyarrow.parquet as pq
+from distributed import as_completed
 
 from pathlib import Path
 from typing import Literal, List, Tuple, Optional
@@ -19,9 +19,6 @@ from upath import UPath
 
 from hydro_health.helpers.tools import get_config_item
 from hydro_health.engines.Engine import Engine
-
-logger = logging.getLogger(__name__)
-
 
 INPUTS = pathlib.Path(__file__).parents[3] / 'inputs'
 OUTPUTS = pathlib.Path(__file__).parents[3] / 'outputs'
@@ -38,7 +35,9 @@ def _standardize_col_name(col: str) -> str:
     return str(col).strip()
 
 
-def _save_parquet_file(df: pd.DataFrame, output_dir: str, file_name: str, is_aws: bool, local_tmp_dir: str, verbose_prefix: str, verbose: bool) -> None:
+def _save_parquet_file(
+    df: pd.DataFrame, output_dir: str, file_name: str, is_aws: bool, local_tmp_dir: str,
+) -> None:
     """Save through a temporary file and always remove temporary artifacts."""
     unique_tmp_name = f"{uuid.uuid4().hex}_{file_name}"
     tmp_path = str(Path(local_tmp_dir) / unique_tmp_name)
@@ -61,10 +60,6 @@ def _save_parquet_file(df: pd.DataFrame, output_dir: str, file_name: str, is_aws
                 os.replace(partial, destination)
             finally:
                 partial.unlink(missing_ok=True)
-
-        Engine.write_message_dask(
-            f"{verbose_prefix} [SUCCESS] Saved tile to: {final_path}", OUTPUTS
-        )
     finally:
         Path(tmp_path).unlink(missing_ok=True)
 
@@ -103,7 +98,7 @@ def _read_required_columns(f_path: str, mode: str, year_ranges: list) -> pd.Data
         "bpi_broad", "bpi_fine", "curv_plan", "curv_profile",
         "curv_total", "flowacc", "flowdir", "gradmag", "rugosity",
         "shearproxy", "slope", "tci", "terrain_classification",
-        "unc", "uncertainty", "DTS",
+        "unc", "uncertainty", "dts", "distance_to_shore",
     )
     shared_tokens = ("grain", "sed_size", "prim_sed", "sed_type", "survey")
 
@@ -146,20 +141,12 @@ def _read_required_columns(f_path: str, mode: str, year_ranges: list) -> pd.Data
         source.seek(0)
         return pd.read_parquet(source, engine="pyarrow", columns=selected)
 
-def _process_training_tile(gdf: pd.DataFrame, output_dir: str, tile_name: str, year_ranges: list, 
-                           is_aws: bool, local_tmp_dir: str, current_index: int, total_count: int, verbose: bool,
-                           overwrite_files: bool = False,
-                           ) -> Tuple[List[str], List[str], str]:
-    """Processes a training tile and writes out BOTH a wide format and batch format data files."""
-    progress_str = f" [{current_index}/{total_count}]" if current_index and total_count else ""
-    saved_files = []
-    existing_files = []
-    
-    if not year_ranges:
-        if verbose:
-            Engine.write_message_dask(f"{progress_str} [WARNING] 'year_ranges' is empty. No pairs processed for {tile_name}.", OUTPUTS)
-        return saved_files, existing_files, "NO PARQUET FILES GENERATED"
-
+def _process_training_tile(
+    gdf: pd.DataFrame, output_dir: str, tile_name: str, year_ranges: list,
+    is_aws: bool, local_tmp_dir: str, overwrite_files: bool,
+    outcomes: dict[str, tuple[str, str]],
+) -> None:
+    """Write the training batches and record each pair outcome."""
     rename_dict_global = {}
     for c in gdf.columns:
         new_c = _standardize_col_name(c)
@@ -182,17 +169,16 @@ def _process_training_tile(gdf: pd.DataFrame, output_dir: str, tile_name: str, y
 
     valid_pairs = []
     for y0, y1 in year_ranges:
-        if get_bathy_col(str(y0)) and get_bathy_col(str(y1)):
+        missing_years = [str(year) for year in (y0, y1) if not get_bathy_col(str(year))]
+        if missing_years:
+            outcomes[f"{y0}_{y1}"] = (
+                "SKIPPED", f"Missing bathymetry for {', '.join(missing_years)}",
+            )
+        else:
             valid_pairs.append((y0, y1))
 
     if not valid_pairs:
-        Engine.write_message_dask(
-            f"{progress_str} [WARNING] Training tile {tile_name} does not "
-            "contain both bathymetry years for any configured year pair. "
-            "No training batch files will be generated for this tile.",
-            OUTPUTS,
-        )
-        return saved_files, existing_files, "NO VALID YEAR PAIRS"
+        return
 
     valid_pair_strs = [f"{y0}_{y1}" for y0, y1 in valid_pairs]
     cols_to_drop = []
@@ -203,15 +189,13 @@ def _process_training_tile(gdf: pd.DataFrame, output_dir: str, tile_name: str, y
                 cols_to_drop.append(c)
     if cols_to_drop:
         wide_gdf.drop(columns=cols_to_drop, inplace=True)
-    
-    cols_created_batch = []
-    
+
     for y0, y1 in valid_pairs:
         y0_str, y1_str = str(y0), str(y1)
         pair_name = f"{y0_str}_{y1_str}"
         out_name_batch = f"{tile_name}_{pair_name}_training_batch.parquet"
         if not overwrite_files and _output_exists(output_dir, out_name_batch):
-            existing_files.append(out_name_batch)
+            outcomes[pair_name] = ("EXISTS", "Batch already exists")
             continue
         
         pair_df = pd.DataFrame()
@@ -244,7 +228,10 @@ def _process_training_tile(gdf: pd.DataFrame, output_dir: str, tile_name: str, y
                 elif "gradmag" in base: pair_df['gradmag_t'] = wide_gdf[c]
                 elif "rugosity" in base: pair_df['rugosity_t'] = wide_gdf[c]
                 elif "shearproxy" in base: pair_df['shearproxy_t'] = wide_gdf[c]
-                elif "distance_to_shore" in base: pair_df['distance_to_shore_t'] = wide_gdf[c]
+                elif base == "dts" or (
+                    "distance_to_shore" in base and "DTS_t" not in pair_df
+                ):
+                    pair_df["DTS_t"] = wide_gdf[c]
                 elif "slope_deg" in base: pair_df['slope_deg_t'] = wide_gdf[c]
                 elif "slope" in base: pair_df['slope_t'] = wide_gdf[c]
                 elif "tci" in base: pair_df['tci_t'] = wide_gdf[c]
@@ -274,56 +261,29 @@ def _process_training_tile(gdf: pd.DataFrame, output_dir: str, tile_name: str, y
             'curv_plan_t', 'curv_profile_t', 'curv_total_t', 'flowacc_t', 
             'flowdir_cos_t', 'flowdir_sin_t', 'gradmag_t', 'rugosity_t', 
             'shearproxy_t', 'slope_t', 'slope_deg_t', 'tci_t', 
-            'terrain_classification_t', 'delta_bathy', 'distance_to_shore_t',
+            'terrain_classification_t', 'delta_bathy', 'DTS_t',
             f'hurr_strength_mean_{y0_str}_{y1_str}', f'tsm_mean_{y0_str}_{y1_str}', 
             'grain_size_layer', 'prim_sed_layer', 'survey_end_date'
         ]
 
-        missing_cols = [c for c in ordered_cols if c not in pair_df.columns]
-        if missing_cols:
-            Engine.write_message_dask(
-                f"{progress_str} [WARNING] Training batch {tile_name} "
-                f"{pair_name} is missing columns: {missing_cols}. "
-                "The batch file will be written without them.",
-                OUTPUTS,
-            )
         final_cols = [c for c in ordered_cols if c in pair_df.columns]
-        
-        Engine.write_message_dask(
-            f"{progress_str} [INFO] Training batch {tile_name} {pair_name} used columns: {final_cols}",
-            OUTPUTS
-        )
-
+        missing_cols = [c for c in ordered_cols if c not in pair_df.columns]
         pair_df = pair_df[final_cols]
         _deduplicate_pixels(pair_df)
-        
-        _save_parquet_file(pair_df, output_dir, out_name_batch, is_aws, local_tmp_dir, progress_str, verbose)
-        saved_files.append(out_name_batch)
-            
-        if not cols_created_batch:
-            cols_created_batch = pair_df.columns.tolist()
-            
+        _save_parquet_file(pair_df, output_dir, out_name_batch, is_aws, local_tmp_dir)
+        detail = f"Saved {len(pair_df):,} rows to {UPath(output_dir) / out_name_batch}"
+        if missing_cols:
+            detail += f" | Missing columns: {', '.join(missing_cols)}"
+        outcomes[pair_name] = ("SUCCESS", detail)
         del pair_df
 
-    del wide_gdf
-    
-    summary = []
-    if cols_created_batch: summary.append(f"BATCH COLS: {cols_created_batch}")
 
-    if existing_files:
-        summary.append(f"EXISTING FILES: {len(existing_files)}")
-
-    return saved_files, existing_files, "  ||  ".join(summary) if summary else "NO PARQUET FILES GENERATED"
-
-def _process_prediction_tile(gdf: pd.DataFrame, output_dir: str, tile_name: str, year_ranges: list, 
-                             is_aws: bool, local_tmp_dir: str, current_index: int, total_count: int, verbose: bool,
-                             overwrite_files: bool = False,
-                             ) -> Tuple[List[str], List[str], str]:
-    """Write one prediction batch for each configured pair """
-    progress_str = f" [{current_index}/{total_count}]" if current_index and total_count else ""
-    saved_files = []
-    existing_files = []
-
+def _process_prediction_tile(
+    gdf: pd.DataFrame, output_dir: str, tile_name: str, year_ranges: list,
+    is_aws: bool, local_tmp_dir: str, overwrite_files: bool,
+    outcomes: dict[str, tuple[str, str]],
+) -> None:
+    """Write the prediction batches and record each pair outcome."""
     rename_dict_global = {}
     for c in gdf.columns:
         new_c = _standardize_col_name(c)
@@ -365,7 +325,10 @@ def _process_prediction_tile(gdf: pd.DataFrame, output_dir: str, tile_name: str,
         elif "gradmag" in base: pair_df['gradmag_t'] = wide_gdf[c]
         elif "rugosity" in base: pair_df['rugosity_t'] = wide_gdf[c]
         elif "shearproxy" in base: pair_df['shearproxy_t'] = wide_gdf[c]
-        elif "distance_to_shore" in base: pair_df['distance_to_shore_t'] = wide_gdf[c]
+        elif base == "dts" or (
+            "distance_to_shore" in base and "DTS_t" not in pair_df
+        ):
+            pair_df["DTS_t"] = wide_gdf[c]
         elif "slope_deg" in base: pair_df['slope_deg_t'] = wide_gdf[c]
         elif "slope" in base and "deg" not in base: pair_df['slope_t'] = wide_gdf[c]
         elif "tci" in base: pair_df['tci_t'] = wide_gdf[c]
@@ -380,26 +343,30 @@ def _process_prediction_tile(gdf: pd.DataFrame, output_dir: str, tile_name: str,
         'curv_plan_t', 'curv_profile_t', 'curv_total_t', 'flowacc_t', 
         'gradmag_t', 'rugosity_t', 'shearproxy_t', 'slope_t', 'slope_deg_t', 
         'tci_t', 'terrain_classification_t', 'uc_t', 'flowdir_sin_t', 'flowdir_cos_t',
-        'distance_to_shore_t'
+        'DTS_t'
     ]
 
     ordered_cols.extend([
         'grain_size_layer', 'prim_sed_layer', 'survey_end_date'
     ])
 
-    cols_created_batch = []
     for y0, y1 in year_ranges:
         pair_name = f"{y0}_{y1}"
         hurr_col = f"hurr_strength_mean_{pair_name}"
         tsm_col = f"tsm_mean_{pair_name}"
-        if hurr_col not in wide_gdf.columns or tsm_col not in wide_gdf.columns:
+        missing_inputs = [c for c in (hurr_col, tsm_col) if c not in wide_gdf.columns]
+        if missing_inputs:
+            outcomes[pair_name] = ("SKIPPED", f"Missing inputs: {', '.join(missing_inputs)}")
             continue
         if not wide_gdf[[hurr_col, tsm_col]].notna().all(axis=1).any():
+            outcomes[pair_name] = (
+                "SKIPPED", "No pixel has both hurricane and TSM data",
+            )
             continue
 
         out_name_batch = f"{tile_name}_{pair_name}_prediction_batch.parquet"
         if not overwrite_files and _output_exists(output_dir, out_name_batch):
-            existing_files.append(out_name_batch)
+            outcomes[pair_name] = ("EXISTS", "Batch already exists")
             continue
 
         batch_df = pair_df.copy()
@@ -411,91 +378,63 @@ def _process_prediction_tile(gdf: pd.DataFrame, output_dir: str, tile_name: str,
         pair_cols = ordered_cols[:4] + ['year_t', 'year_t1'] + ordered_cols[4:-3] + [
             hurr_col, tsm_col
         ] + ordered_cols[-3:]
-        missing_cols = [c for c in pair_cols if c not in batch_df.columns]
-        if missing_cols:
-            Engine.write_message_dask(
-                f"{progress_str} [WARNING] Prediction batch {tile_name} "
-                f"{pair_name} is missing columns: {missing_cols}. "
-                "The batch file will be written without them.",
-                OUTPUTS,
-            )
-
         final_cols = [c for c in pair_cols if c in batch_df.columns]
-        Engine.write_message_dask(
-            f"{progress_str} [INFO] Prediction batch {tile_name} {pair_name} used columns: {final_cols}",
-            OUTPUTS
-        )
+        missing_cols = [c for c in pair_cols if c not in batch_df.columns]
         batch_df = batch_df[final_cols]
         _deduplicate_pixels(batch_df)
-        _save_parquet_file(batch_df, output_dir, out_name_batch, is_aws, local_tmp_dir, progress_str, verbose)
-        saved_files.append(out_name_batch)
-        if not cols_created_batch:
-            cols_created_batch = batch_df.columns.tolist()
+        _save_parquet_file(batch_df, output_dir, out_name_batch, is_aws, local_tmp_dir)
+        detail = f"Saved {len(batch_df):,} rows to {UPath(output_dir) / out_name_batch}"
+        if missing_cols:
+            detail += f" | Missing columns: {', '.join(missing_cols)}"
+        outcomes[pair_name] = ("SUCCESS", detail)
         del batch_df
-
-    if not saved_files and not existing_files:
-        Engine.write_message_dask(
-            f"{progress_str} [WARNING] Prediction tile {tile_name} has no configured year pair "
-            "with both hurricane and TSM data on at least one pixel. "
-            "No prediction batches generated.", OUTPUTS
-        )
-
-    del pair_df
-    del wide_gdf
-    
-    summary = []
-    if cols_created_batch: summary.append(f"BATCH COLS: {cols_created_batch}")
-    if existing_files: summary.append(f"EXISTING FILES: {len(existing_files)}")
-
-    return saved_files, existing_files, "  ||  ".join(summary) if summary else "NO PARQUET FILES GENERATED"
 
 
 def _transform_tile_task(params: list) -> str:
-    """Dask Worker: Reads file -> Calls specific processor -> Cleans up temp -> Returns status."""
+    """Transform one tile and log one outcome per configured year pair."""
     (
         f_path, mode, year_ranges, output_dir, tile_name, is_aws,
-        local_tmp_dir, current_index, total_count, verbose, overwrite_files,
+        local_tmp_dir, current_index, total_count, overwrite_files,
     ) = params
-    
+    outcomes = {}
+    error = None
+
     try:
         gdf = _read_required_columns(f_path, mode, year_ranges)
-
         if mode == "training":
-            saved, existing, cols_str = _process_training_tile(
-                gdf, output_dir, tile_name, year_ranges, is_aws,
-                local_tmp_dir, current_index, total_count, verbose,
-                overwrite_files,
-            )
+            process_tile = _process_training_tile
         elif mode == "prediction":
-            saved, existing, cols_str = _process_prediction_tile(
-                gdf, output_dir, tile_name, year_ranges, is_aws,
-                local_tmp_dir, current_index, total_count, verbose,
-                overwrite_files,
-            )
+            process_tile = _process_prediction_tile
         else:
             raise ValueError(f"Unsupported transformation mode: {mode}")
 
-        if saved:
-            for s in saved:
-                Engine.write_message_dask(f"   -> [OUTPUT VERIFIED] Batch file generated successfully at: {UPath(output_dir) / s}", OUTPUTS)
+        process_tile(
+            gdf, output_dir, tile_name, year_ranges, is_aws,
+            local_tmp_dir, overwrite_files, outcomes,
+        )
+    except Exception as exc:
+        error = " ".join(f"{type(exc).__name__}: {exc}".splitlines())
 
-        if not saved and existing:
-            return f"Skipped: {tile_name} ({len(existing)} valid output files already exist)"
-
-        return (
-            f"Success: {tile_name} (Generated: {len(saved)}; "
-            f"already existed: {len(existing)}; directory: {output_dir})\n"
-            f"   -> {cols_str}"
+    for pair_name in dict.fromkeys(f"{y0}_{y1}" for y0, y1 in year_ranges):
+        if pair_name in outcomes:
+            status, detail = outcomes[pair_name]
+        else:
+            status, detail = "FAILED", f"Tile processing stopped: {error}"
+        Engine.write_message_dask(
+            f"[{current_index}/{total_count}] [{mode.upper()}] [{status}] "
+            f"{tile_name} {pair_name} | {detail}",
+            OUTPUTS,
         )
 
-    except Exception as e:
-        message = (
-            f"ERROR: Failed transforming {os.path.basename(f_path)}: "
-            f"{type(e).__name__}: {e}"
-        )
-        Engine.write_message_dask(message, OUTPUTS)
-        logger.exception(message)
-        return f"Failed: {os.path.basename(f_path)} - {type(e).__name__}: {e}"
+    if error is not None:
+        return "Failed"
+    statuses = {status for status, _ in outcomes.values()}
+    if "SUCCESS" in statuses:
+        return "Success"
+    if "EXISTS" in statuses:
+        return "Already complete"
+    return "Skipped"
+
 
 class BatchTilingEngine(Engine):
     """Class for transforming wide parquet files in batch/long format"""
@@ -526,7 +465,8 @@ class BatchTilingEngine(Engine):
         self.local_tmp_dir.mkdir(parents=True, exist_ok=True)
         
         self.inputs_dir = INPUTS
-        self._worker_count = 1
+        self.n_workers = 16
+        self.threads_per_worker = 2
 
     def _resolve_paths(self, region: str) -> None:
         """Resolve paths dynamically for aws or local environments and the given eco region."""
@@ -546,8 +486,8 @@ class BatchTilingEngine(Engine):
             self.training_tiles_dir.mkdir(parents=True, exist_ok=True)
             self.prediction_tiles_dir.mkdir(parents=True, exist_ok=True)
 
-    def _process_pipeline(self, base_dir: UPath, mode: Literal["training", "prediction"], verbose_workers: bool = False) -> None:
-        """Orchestrates the tile format transformation pipeline via Dask mapping."""
+    def _process_pipeline(self, base_dir: UPath, mode: Literal["training", "prediction"]) -> None:
+        """Transform tiles using a rolling queue of Dask tasks."""
         self.write_message(f"--- Starting {mode.upper()} format pipeline ---", OUTPUTS)
         self.write_message(self.log_system_metrics(), OUTPUTS)
         
@@ -586,36 +526,52 @@ class BatchTilingEngine(Engine):
                 str(self.local_tmp_dir),
                 i + 1,
                 total_files,
-                verbose_workers,
                 self.overwrite,
             ])
 
-        batch_size = max(4, self._worker_count * 4)
+        max_in_flight = self.n_workers * self.threads_per_worker
         self.write_message(
-            f"Submitting {total_files} task(s) in batches of at most "
-            f"{batch_size}...",
+            f"Submitting {total_files} task(s) with up to "
+            f"{max_in_flight} in flight...",
             OUTPUTS,
         )
+        submitted = min(max_in_flight, total_files)
+        completed = as_completed(
+            self.client.map(_transform_tile_task, params_list[:submitted]),
+            loop=self.client.loop,
+        )
         results = []
-        for start in range(0, total_files, batch_size):
-            batch = params_list[start:start + batch_size]
-            futures = self.client.map(_transform_tile_task, batch)
-            results.extend(self.client.gather(futures))
-            del futures
+        next_progress = 250
+        for finished in completed.batches():
+            # Refill the queue for every task that has already finished.
+            next_submission = min(submitted + len(finished), total_files)
+            if next_submission > submitted:
+                completed.update(self.client.map(
+                    _transform_tile_task, params_list[submitted:next_submission],
+                ))
+                submitted = next_submission
 
-        success_count = sum(1 for r in results if r and r.startswith("Success"))
-        skipped_count = sum(1 for r in results if r and r.startswith("Skipped"))
-        failed_msgs = [r for r in results if r and r.startswith("Failed")]
+            results.extend(self.client.gather(finished))
+            for future in finished:
+                future.release()
 
-        self.write_message(f"[TRANSFORMATION SUMMARY] Mode: {mode.upper()}", OUTPUTS)
-        self.write_message(f" -> Total Attempted Tasks: {total_files}", OUTPUTS)
-        self.write_message(f" -> Successful Tasks: {success_count}", OUTPUTS)
-        self.write_message(f" -> Already Complete Tasks: {skipped_count}", OUTPUTS)
-        self.write_message(f" -> Failed/Error Tasks: {len(failed_msgs)}", OUTPUTS)
-            
-        if failed_msgs:
-            self.write_message("Transformation Errors:\n" + "\n".join(failed_msgs), OUTPUTS)
-            
+            processed = len(results)
+            if processed >= next_progress or processed == total_files:
+                self.write_message(
+                    f"{mode.upper()}: {submitted:,} of {total_files:,} submitted, "
+                    f"{processed:,} processed, {submitted - processed:,} in flight.",
+                    OUTPUTS,
+                )
+                next_progress = (processed // 250 + 1) * 250
+
+        self.write_message(
+            f"[TRANSFORMATION SUMMARY] {mode.upper()} | "
+            f"{total_files:,} tiles processed | {results.count('Success'):,} successful | "
+            f"{results.count('Already complete'):,} already complete | "
+            f"{results.count('Skipped'):,} skipped | {results.count('Failed'):,} failed",
+            OUTPUTS,
+        )
+
         self.write_message(self.log_system_metrics(), OUTPUTS)
 
     def run(self) -> None:
@@ -627,8 +583,8 @@ class BatchTilingEngine(Engine):
             )
             self.setup_dask(
                 self.env,
-                n_workers=16,
-                threads_per_worker=2,
+                n_workers=self.n_workers,
+                threads_per_worker=self.threads_per_worker,
                 memory_limit='6GB',
             )
             
@@ -643,13 +599,11 @@ class BatchTilingEngine(Engine):
                 self._process_pipeline(
                     base_dir=self.prediction_tiles_dir, 
                     mode="prediction",
-                    verbose_workers=False
                 )
 
                 self._process_pipeline(
                     base_dir=self.training_tiles_dir, 
                     mode="training",
-                    verbose_workers=False
                 )
                 
         finally:

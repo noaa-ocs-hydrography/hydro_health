@@ -3,8 +3,10 @@
 import re
 import os
 import gc
+import math
 import shutil
 import pathlib
+from itertools import islice
 from pathlib import Path
 
 import s3fs
@@ -16,8 +18,10 @@ from rasterio.coords import disjoint_bounds
 from rasterio.crs import CRS
 from rasterio.enums import Resampling
 from rasterio.windows import Window
-from rasterio.warp import reproject, transform, transform_bounds
+from rasterio.vrt import WarpedVRT
+from rasterio.warp import transform, transform_bounds
 import dask
+from dask.distributed import as_completed
 import pyarrow.parquet as pq
 from upath import UPath
 
@@ -28,7 +32,9 @@ INPUTS = pathlib.Path(__file__).parents[3] / 'inputs'
 OUTPUTS = pathlib.Path(__file__).parents[3] / 'outputs' 
 
 TERRAIN_PRODUCT_ALIASES = {
-    "distance_to_shore": "distance_to_shore",
+    "distance_to_shore": "DTS",
+    "dts": "DTS",
+    "dts_filled": "DTS",
     "bathy": "bathy",
     "bpi_broad": "bpi_broad",
     "broad_bpi": "bpi_broad",
@@ -76,7 +82,7 @@ PREDICTION_BT_VARIABLES = [
     "tci",
     "terrain_classification",
     "uc",
-    "distance_to_shore",
+    "DTS",
 ]
 
 TRAINING_TERRAIN_VARIABLES = [
@@ -94,7 +100,7 @@ TRAINING_TERRAIN_VARIABLES = [
     "slope_deg",
     "tci",
     "terrain_classification",
-    "distance_to_shore",
+    "DTS",
 ]
 
 
@@ -584,34 +590,6 @@ def _bounds_in_crs(bounds: tuple, source_crs, destination_crs) -> tuple:
     return transform_bounds(source_crs, destination_crs, *bounds, densify_pts=21)
 
 
-def _requested_window(src, bounds: tuple):
-    """Return the full pixel-aligned window requested by geographic bounds."""
-    requested = src.window(*bounds).round_offsets().round_lengths()
-    if requested.width <= 0 or requested.height <= 0:
-        return None
-    return requested
-
-
-def _clipped_window(src, bounds: tuple):
-    """Return a pixel-aligned window clipped to a raster, or None when disjoint."""
-    if disjoint_bounds(bounds, src.bounds):
-        return None
-
-    requested = _requested_window(src, bounds)
-    if requested is None:
-        return None
-    full = Window(0, 0, src.width, src.height)
-    try:
-        clipped = requested.intersection(full)
-    except rasterio.errors.WindowError:
-        return None
-
-    clipped = clipped.round_offsets().round_lengths()
-    if clipped.width <= 0 or clipped.height <= 0:
-        return None
-    return clipped
-
-
 def _valid_mask(data: np.ndarray, nodata) -> np.ndarray:
     """Build a validity mask that handles numeric, NaN, and absent NoData values."""
     if np.issubdtype(data.dtype, np.floating):
@@ -649,115 +627,110 @@ def _crs_equivalent(left_crs, right_crs) -> bool:
     )
 
 
-def _transform_alignment_details(
-    current_transform, reference_transform
-) -> tuple[bool, float, float, bool]:
-    """Compare affine transforms, allowing at most a 0.125-pixel offset.
-
-    Terrain tools sometimes round an otherwise matching raster origin by less
-    than one pixel. Rasters within one eighth of a pixel are treated as using
-    the same row/column grid. The final return value records whether this
-    relaxed allowance, rather than the strict numeric tolerance, was needed.
-    """
-    coefficient_names = ("a", "b", "c", "d", "e", "f")
-    max_difference = max(
-        abs(
-            float(getattr(current_transform, coefficient))
-            - float(getattr(reference_transform, coefficient))
-        )
-        for coefficient in coefficient_names
-    )
-
-    pixel_width = float(
-        np.hypot(reference_transform.a, reference_transform.d)
-    )
-    pixel_height = float(
-        np.hypot(reference_transform.b, reference_transform.e)
-    )
-    pixel_size = max(pixel_width, pixel_height)
-    strict_tolerance = max(pixel_size * 0.001, 1e-9)
-    tolerance = max(pixel_size * 0.125, 1e-9)
-    matches = max_difference <= tolerance
-    used_subpixel_tolerance = matches and max_difference > strict_tolerance
-    return matches, max_difference, tolerance, used_subpixel_tolerance
-
-
 def _build_spatial_catalog(raster_files: list, is_aws: bool) -> list:
-    """Read raster metadata once so every tile does not reopen every S3 file."""
+    """Read metadata once and retain failures for missing-input diagnostics."""
     catalog = []
     for file in raster_files:
         try:
             with rasterio.open(_to_rasterio_path(file, is_aws)) as src:
                 if src.crs is None:
-                    Engine.write_message_dask(
-                        f"WARNING: Skipping raster without a CRS: {file}", OUTPUTS
-                    )
-                    continue
-                raster_crs = src.crs.to_wkt()
-                catalog.append((file, tuple(src.bounds), raster_crs))
+                    catalog.append((file, None, None, "TIFF has no CRS"))
+                else:
+                    catalog.append((file, tuple(src.bounds), src.crs.to_wkt(), None))
         except Exception as e:
-            Engine.write_message_dask(
-                f"WARNING: Could not catalog raster {file}: {e}", OUTPUTS
-            )
+            catalog.append((file, None, None, f"metadata read failed: {e}"))
     return catalog
 
 
 def _files_intersecting_tile(
-    tile_bounds: tuple, subgrid_crs, raster_catalog: list
-) -> list:
-    """Select catalogued rasters whose bounds intersect a tile."""
+    tile_bounds: tuple, subgrid_crs, raster_catalog: list, original_tile: str
+) -> tuple[list, dict[str, list[str]]]:
+    """Select intersecting rasters and retain why other candidates were excluded."""
     intersecting = []
-    for file, raster_bounds, raster_crs in raster_catalog:
-        try:
-            bounds = _bounds_in_crs(tile_bounds, subgrid_crs, raster_crs)
-            if not disjoint_bounds(bounds, raster_bounds):
-                intersecting.append(file)
-        except Exception as e:
-            Engine.write_message_dask(
-                f"WARNING: Could not compare tile bounds with {file}: {e}", OUTPUTS
-            )
-    return intersecting
+    issues = {}
+    for file, raster_bounds, raster_crs, issue in raster_catalog:
+        if issue is None:
+            try:
+                bounds = _bounds_in_crs(tile_bounds, subgrid_crs, raster_crs)
+                if not disjoint_bounds(bounds, raster_bounds):
+                    intersecting.append(file)
+                    continue
+                issue = "TIFF bounds do not overlap the subtile"
+            except Exception as e:
+                issue = f"could not compare TIFF bounds: {e}"
+        column = _standardize_col_name(Path(file).stem, original_tile)
+        issues.setdefault(column, []).append(f"{file} ({issue})")
+    return intersecting, issues
+
+
+def _target_tile_grid(bounds: tuple, resolution: float) -> tuple:
+    """Use a shared grid and assign each pixel center to one side of a tile edge."""
+    left, bottom, right, top = bounds
+    col_start = math.ceil(left / resolution - 0.5)
+    col_stop = math.ceil(right / resolution - 0.5)
+    row_start = math.ceil(-top / resolution - 0.5)
+    row_stop = math.ceil(-bottom / resolution - 0.5)
+    transform = rasterio.transform.from_origin(
+        col_start * resolution, -row_start * resolution, resolution, resolution
+    )
+    return transform, (row_stop - row_start, col_stop - col_start)
 
 
 def _read_aligned_gridded_raster(
     src,
-    window,
-    common_transform,
-    common_shape: tuple[int, int],
-    common_crs,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Read one raster and align its values to the tile's destination grid."""
-    current_transform = src.window_transform(window)
-    current_shape = (int(window.height), int(window.width))
-    (transform_matches, _, _, _) = _transform_alignment_details(
-        current_transform, common_transform
-    )
-    shape_matches = current_shape == common_shape
+    target_transform,
+    target_shape: tuple[int, int],
+    target_crs,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Read aligned cells directly, or warp and retry on the destination grid."""
+    height, width = target_shape
+    target_bounds = rasterio.transform.array_bounds(height, width, target_transform)
+    source_transform = src.transform
+    if _crs_equivalent(src.crs, target_crs) and np.allclose(
+        (source_transform.a, source_transform.b, source_transform.d, source_transform.e),
+        (target_transform.a, 0, 0, target_transform.e),
+        rtol=0,
+        atol=1e-8,
+    ):
+        try:
+            window = src.window(*target_bounds)
+        except rasterio.errors.WindowError:
+            # An inconsistent source window can still be read through GDAL's warp.
+            pass
+        else:
+            col, row = round(window.col_off), round(window.row_off)
+            if (
+                abs(window.col_off - col) < 1e-6
+                and abs(window.row_off - row) < 1e-6
+                and 0 <= col <= src.width - width
+                and 0 <= row <= src.height - height
+            ):
+                data = src.read(
+                    1, window=Window(col, row, width, height),
+                    masked=True, out_dtype="float32",
+                )
+                values = data.filled(np.nan)
+                valid = _valid_mask(values, src.nodata)
+                values[~valid] = np.nan
+                return values, valid, False
 
-    data = src.read(1, window=window)
-    valid = _valid_mask(data, src.nodata)
-    values = data.astype(np.float32, copy=False)
-    values[~valid] = np.nan
-
-    if not shape_matches or not transform_matches:
-        aligned_values = np.full(common_shape, np.nan, dtype=np.float32)
-        reproject(
-            source=values,
-            destination=aligned_values,
-            src_transform=current_transform,
-            src_crs=src.crs,
-            src_nodata=np.nan,
-            dst_transform=common_transform,
-            dst_crs=common_crs,
-            dst_nodata=np.nan,
+    try:
+        with WarpedVRT(
+            src,
+            crs=target_crs,
+            transform=target_transform,
+            width=width,
+            height=height,
+            dtype="float32",
+            nodata=np.nan,
             resampling=Resampling.nearest,
-            init_dest_nodata=True,
-            num_threads=1,
-        )
-        values = aligned_values
-        valid = np.isfinite(values)
-
-    return values, valid
+        ) as warped:
+            values = warped.read(1, masked=True).filled(np.nan)
+    except Exception as e:
+        raise RuntimeError(f"warp/read retry failed: {e}") from e
+    valid = _valid_mask(values, src.nodata)
+    values[~valid] = np.nan
+    return values, valid, True
 
 
 def _subtile_process_gridded(
@@ -765,66 +738,59 @@ def _subtile_process_gridded(
     raster_files: list,
     is_aws: bool,
     subgrid_crs,
-) -> tuple[pd.DataFrame, object]:
-    """Read one tile's gridded rasters sequentially inside its worker.
-
-    The arrays never return to the Dask client. The first intersecting raster
-    defines a full-tile destination grid. Rasters with partial coverage or a
-    shifted origin are mapped into that grid and uncovered cells remain NaN.
-    """
+    target_crs: str,
+    target_res: float,
+    input_issues: dict[str, list[str]],
+    raster_errors: list[str],
+) -> tuple[pd.DataFrame, object, list[str]]:
+    """Read or warp each gridded raster to the same configured subtile grid."""
     original_tile = str(sub_grid['original_tile'])
     pattern = re.compile(rf"(?:^|_){re.escape(original_tile)}(?:_|\.)", re.IGNORECASE)
 
     filtered_files = [f for f in raster_files if pattern.search(Path(f).name)]
 
     if not filtered_files:
-        return pd.DataFrame(), None
+        return pd.DataFrame(), None, []
 
-    tile_extent = sub_grid.geometry.bounds
+    common_crs = CRS.from_user_input(target_crs)
+    tile_extent = _bounds_in_crs(sub_grid.geometry.bounds, subgrid_crs, common_crs)
+    common_transform, common_shape = _target_tile_grid(tile_extent, target_res)
+    if min(common_shape) <= 0:
+        return pd.DataFrame(), common_crs, []
+
+    tile_bounds = rasterio.transform.array_bounds(*common_shape, common_transform)
     flattened_arrays = {}
     master_valid = None
-    common_transform = None
-    common_shape = None
-    common_crs = None
+    warped_filenames = []
 
     for file in filtered_files:
+        col_name = _standardize_col_name(Path(file).stem, original_tile)
         try:
             with rasterio.open(_to_rasterio_path(file, is_aws)) as src:
                 if src.crs is None:
-                    Engine.write_message_dask(
-                        f"WARNING: Skipping gridded raster without a CRS: {file}",
-                        OUTPUTS,
-                    )
+                    input_issues.setdefault(col_name, []).append(f"{file} (TIFF has no CRS)")
                     continue
-                raster_bounds = _bounds_in_crs(tile_extent, subgrid_crs, src.crs)
-                requested_window = _requested_window(src, raster_bounds)
-                window = _clipped_window(src, raster_bounds)
-                if requested_window is None or window is None:
-                    continue
-
-                if common_transform is None:
-                    common_transform = src.window_transform(requested_window)
-                    common_shape = (
-                        int(requested_window.height),
-                        int(requested_window.width),
-                    )
-                    common_crs = src.crs
-
-                if not _crs_equivalent(src.crs, common_crs):
-                    Engine.write_message_dask(
-                        "WARNING: Skipping gridded raster with a different CRS "
-                        f"{file}: expected={common_crs!r}, got={src.crs!r}, "
-                        f"expected_epsg={common_crs.to_epsg()}, "
-                        f"got_epsg={src.crs.to_epsg()}.",
-                        OUTPUTS,
-                    )
-                    continue
-
-                values, valid = _read_aligned_gridded_raster(
-                    src, window, common_transform, common_shape, common_crs
+                raster_bounds = _bounds_in_crs(tile_bounds, common_crs, src.crs)
+                left, bottom, right, top = src.bounds
+                source_bounds = (
+                    min(left, right), min(bottom, top),
+                    max(left, right), max(bottom, top),
                 )
+                if disjoint_bounds(raster_bounds, source_bounds):
+                    input_issues.setdefault(col_name, []).append(
+                        f"{file} (TIFF bounds do not overlap the subtile)"
+                    )
+                    continue
 
-                col_name = _standardize_col_name(Path(file).stem, original_tile)
+                values, valid, was_warped = _read_aligned_gridded_raster(
+                    src, common_transform, common_shape, common_crs
+                )
+                if not valid.any():
+                    input_issues.setdefault(col_name, []).append(
+                        f"{file} (read completed but returned no valid pixels on the subtile grid)"
+                    )
+                    continue
+
                 values_flat = values.reshape(-1)
                 valid_flat = valid.reshape(-1)
                 if col_name in flattened_arrays:
@@ -838,14 +804,15 @@ def _subtile_process_gridded(
                 else:
                     master_valid |= valid_flat
 
+                if was_warped:
+                    warped_filenames.append(Path(file).name)
                 del values, values_flat, valid, valid_flat
         except Exception as e:
-            Engine.write_message_dask(
-                f"WARNING: Error reading gridded file {file}: {e}", OUTPUTS
-            )
+            input_issues.setdefault(col_name, []).append(f"{file} (read failed: {e})")
+            raster_errors.append(f"{Path(file).name} (read failed: {e})")
 
     if not flattened_arrays or master_valid is None or not master_valid.any():
-        return pd.DataFrame(), common_crs
+        return pd.DataFrame(), common_crs, []
 
     mask_2d = master_valid.reshape(common_shape)
     rows, cols = np.where(mask_2d)
@@ -861,7 +828,7 @@ def _subtile_process_gridded(
 
     combined_data = pd.DataFrame(df_dict).drop_duplicates(subset=['X', 'Y'])
     del flattened_arrays, master_valid, mask_2d
-    return combined_data, common_crs
+    return combined_data, common_crs, warped_filenames
 
 
 def _sample_ungridded_raster(
@@ -971,6 +938,8 @@ def _subtile_process_ungridded(
     subgrid_crs,
     point_crs,
     data_type: str,
+    input_issues: dict[str, list[str]],
+    raster_errors: list[str],
     training_year_pairs: list[tuple[int, int]] | None = None,
 ) -> pd.DataFrame:
     """Sample intersecting static rasters sequentially inside the tile worker."""
@@ -1031,9 +1000,11 @@ def _subtile_process_ungridded(
                     bathy_pair_mask,
                 )
 
-                if vals is None:
+                if vals is None or not np.isfinite(vals).any():
+                    input_issues.setdefault(col_name, []).append(
+                        f"{file} (sampling returned no valid values at the subtile points)"
+                    )
                     continue
-
                 if col_name in combined_df:
                     existing = combined_df[col_name].to_numpy(copy=False)
 
@@ -1048,10 +1019,8 @@ def _subtile_process_ungridded(
                     combined_df[col_name] = vals
 
         except Exception as e:
-            Engine.write_message_dask(
-                f"WARNING: Failed to sample ungridded raster {file}: {e}",
-                OUTPUTS,
-            )
+            input_issues.setdefault(col_name, []).append(f"{file} (sampling failed: {e})")
+            raster_errors.append(f"{Path(file).name} (sampling failed: {e})")
 
     return combined_df
 
@@ -1061,10 +1030,12 @@ def _conform_output_schema(
     data_type: str,
     bathy_years: list[int],
     training_year_pairs: list[tuple[int, int]],
-    tile_id: str,
     year_ranges: list[tuple[int, int]],
+    input_issues: dict[str, list[str]],
+    log_details: list[str],
+    verbose: bool,
 ) -> pd.DataFrame:
-    """Add missing expected fields, remove unexpected fields, and order columns."""
+    """Require usable values in required fields and order the output columns."""
     if data_type == "prediction":
         variable_columns = [
             f"bt.{variable}" for variable in PREDICTION_BT_VARIABLES
@@ -1128,22 +1099,32 @@ def _conform_output_schema(
         and (column not in combined_df.columns or not combined_df[column].notna().any())
     ]
     if skipped_columns:
-        Engine.write_message_dask(
-            f"Tile {tile_id}: Skipping missing or all-NaN {data_type} "
-            f"hurricane/TSM columns: {skipped_columns}",
-            OUTPUTS,
-        )
+        log_details.append(f"omitted missing or all-NaN hurricane/TSM columns={skipped_columns}")
 
     expected_columns = [
         "X", "Y", *(column for column in variable_columns if column not in skipped_columns)
     ]
     missing_columns = [
-        column for column in expected_columns if column not in combined_df.columns
+        column for column in expected_columns
+        if column not in combined_df or not combined_df[column].notna().any()
     ]
-    for column in missing_columns:
-        combined_df[column] = np.full(
-            len(combined_df), np.nan, dtype=np.float32
-        )
+    if missing_columns:
+        missing_details = []
+        for column in missing_columns:
+            details = input_issues.get(column)
+            if details:
+                reason = ", ".join(details) if verbose else details[0]
+                if not verbose and len(details) > 1:
+                    reason += f" (+{len(details) - 1} other candidate inputs)"
+            elif column.startswith("delta_bathy_") and column in combined_df:
+                reason = "no subtile cells have valid bathymetry for both years"
+            elif column in combined_df:
+                reason = "column has no valid values in the assembled tile"
+            else:
+                reason = "no matching TIFF was discovered for this column in the configured inputs"
+            missing_details.append(f"{column}: {reason}")
+        log_details.append(f"missing required variables ({', '.join(missing_details)})")
+        return pd.DataFrame()
 
     protected_columns = set(expected_columns) | optional_columns | {"FID", "tile_id"}
     unexpected_columns = [
@@ -1152,19 +1133,8 @@ def _conform_output_schema(
         if column not in protected_columns
     ]
     if unexpected_columns:
-        Engine.write_message_dask(
-            f"WARNING: Tile {tile_id}: Excluding unexpected {data_type} "
-            f"columns: {unexpected_columns}",
-            OUTPUTS,
-        )
+        log_details.append(f"excluded unexpected columns={unexpected_columns}")
         combined_df.drop(columns=unexpected_columns, inplace=True)
-
-    if missing_columns:
-        Engine.write_message_dask(
-            f"WARNING: Tile {tile_id}: Added missing {data_type} columns as "
-            f"NaN: {missing_columns}",
-            OUTPUTS,
-        )
 
     return combined_df.loc[:, expected_columns].copy()
 
@@ -1172,7 +1142,7 @@ def _conform_output_schema(
 def _add_training_deltas(
     combined_df: pd.DataFrame,
     training_year_pairs: list[tuple[int, int]],
-    tile_id: str,
+    input_issues: dict[str, list[str]],
 ) -> list[int]:
     """Calculate bathymetry deltas and remove invalid paired columns."""
     sorted_years = sorted(
@@ -1192,7 +1162,9 @@ def _add_training_deltas(
             combined_df[f"delta_bathy_{y0_str}_{y1_str}"] = combined_df[b_y1] - combined_df[b_y0]
             valid_pair_names.append(f"{y0_str}_{y1_str}")
         else:
-            Engine.write_message_dask(f"WARNING: MISSING BATHY DATA: Cannot calculate delta_bathy for {y0_str}_{y1_str} on tile '{tile_id}'.", OUTPUTS)
+            input_issues.setdefault(f"delta_bathy_{y0_str}_{y1_str}", []).append(
+                "cannot calculate the change because a bathymetry column is missing"
+            )
 
     cols_to_drop = [
         c
@@ -1215,22 +1187,29 @@ def _prepare_combined_output(
     tile_id: str,
     training_year_pairs: list[tuple[int, int]],
     year_ranges: list[tuple[int, int]],
+    input_issues: dict[str, list[str]],
+    log_details: list[str],
+    verbose: bool,
 ) -> pd.DataFrame:
     """Calculate training deltas, conform the schema, and order columns."""
     sorted_years = []
     if data_type == "training":
         sorted_years = _add_training_deltas(
-            combined_df, list(training_year_pairs or []), tile_id
+            combined_df, training_year_pairs, input_issues
         )
 
     combined_df = _conform_output_schema(
         combined_df,
         data_type,
         sorted_years,
-        list(training_year_pairs or []),
-        tile_id,
+        training_year_pairs,
         year_ranges,
+        input_issues,
+        log_details,
+        verbose,
     )
+    if combined_df.empty:
+        return combined_df
 
     if 'FID' not in combined_df.columns:
         combined_df['FID'] = np.arange(len(combined_df))
@@ -1251,139 +1230,41 @@ def _prepare_combined_output(
 
 def _save_combined_data(
     combined_df: pd.DataFrame,
-    output_folder: str,
-    data_type: str,
-    tile_id: str,
+    final_path: UPath,
     is_aws: bool,
     local_tmp_dir: str,
-    current_index: int,
-    total_count: int,
-    verbose: bool,
-    training_year_pairs: list[tuple[int, int]] | None = None,
-    year_ranges: list[tuple[int, int]] | None = None,
-) -> pd.DataFrame:
-    """Prepare and save the combined tile data."""
-    if combined_df is None or combined_df.empty:
-        Engine.write_message_dask(
-            f" [{current_index}/{total_count}] [SKIP NO DATA] Tile "
-            f"'{tile_id}': No valid data assembled; no Parquet file created.",
-            OUTPUTS,
-        )
-        return pd.DataFrame()
-
-    combined_df = _prepare_combined_output(
-        combined_df,
-        data_type,
-        tile_id,
-        list(training_year_pairs or []),
-        list(year_ranges or []),
-    )
-
-    output_folder_path = UPath(output_folder)
+    log_details: list[str],
+) -> None:
+    """Publish an already validated tile Parquet."""
     if not is_aws:
-        output_folder_path.mkdir(parents=True, exist_ok=True)
+        final_path.parent.mkdir(parents=True, exist_ok=True)
 
-    filename = f"{tile_id}_{data_type}_clipped_data.parquet"
-    final_save_path = str(output_folder_path / filename)
-    tmp_dst_path = str(Path(local_tmp_dir) / filename)
-
+    final_save_path = str(final_path)
+    tmp_dst_path = str(Path(local_tmp_dir) / final_path.name)
     try:
         combined_df.to_parquet(tmp_dst_path, engine="pyarrow", index=False)
-
         if is_aws:
             s3fs.S3FileSystem().put(tmp_dst_path, final_save_path)
         else:
             shutil.copy2(tmp_dst_path, final_save_path)
-
-        output_columns = [str(column) for column in combined_df.columns]
-        Engine.write_message_dask(
-            f" [{current_index}/{total_count}] [SUCCESS] Created Parquet: "
-            f"{final_save_path}",
-            OUTPUTS,
-        )
-        Engine.write_message_dask(
-            f" [{current_index}/{total_count}] [COLUMNS] {final_save_path} "
-            f"({len(output_columns)} columns): {output_columns}",
-            OUTPUTS,
-        )
-
-        stats_df = _create_nan_stats_csv(combined_df, tile_id)
     finally:
-        if tmp_dst_path != final_save_path and Path(tmp_dst_path).exists():
-            os.remove(tmp_dst_path)
-
-    return stats_df
-
-
-def _has_required_tile_input(
-    gridded_files: list,
-    data_type: str,
-    tile_name: str,
-    current_index: int,
-    total_count: int,
-) -> bool:
-    """Check whether a tile has its required BlueTopo or LiDAR input."""
-    # Prediction requires BlueTopo; training requires combined LiDAR.
-    has_bluetopo = any(
-        "bluetopo" in Path(f).name.lower()
-        or Path(f).name.lower().startswith("bt.")
-        for f in gridded_files
-    )
-    has_combined_lidar = any(
-        "combined" in Path(f).name.lower() for f in gridded_files
-    )
-
-    if data_type == "prediction" and not has_bluetopo:
-        Engine.write_message_dask(
-            f" [{current_index}/{total_count}] [SKIP MISSING INPUT] Tile "
-            f"{tile_name}: Missing required BlueTopo data for prediction.",
-            OUTPUTS,
-        )
-        return False
-
-    if data_type == "training" and not has_combined_lidar:
-        Engine.write_message_dask(
-            f" [{current_index}/{total_count}] [SKIP MISSING INPUT] Tile "
-            f"{tile_name}: Missing required combined LiDAR data for training.",
-            OUTPUTS,
-        )
-        return False
-
-    return True
+        if tmp_dst_path != final_save_path:
+            try:
+                Path(tmp_dst_path).unlink(missing_ok=True)
+            except OSError as e:
+                log_details.append(f"could not remove temporary Parquet {tmp_dst_path}: {e}")
 
 
-def _training_year_pairs_for_tile(
-    gridded_df: pd.DataFrame,
-    data_type: str,
-    year_ranges: list[tuple[int, int]],
-    tile_name: str,
-    current_index: int,
-    total_count: int,
-) -> list[tuple[int, int]]:
-    """Select and report configured pairs present in the tile bathymetry."""
-    valid_training_year_pairs = []
-    if data_type == "training":
-        available_bathy_years = _available_training_bathy_years(gridded_df)
-        valid_training_year_pairs = _available_training_year_pairs(
-            available_bathy_years, year_ranges
-        )
-        if not valid_training_year_pairs:
-            Engine.write_message_dask(
-                f" [{current_index}/{total_count}] "
-                f"[SKIP NO CONFIGURED BATHY PAIR] Tile {tile_name}: "
-                f"valid bathymetry years={available_bathy_years}; none "
-                f"form a configured year range from {year_ranges}.",
-                OUTPUTS,
-            )
-            return []
-
-        Engine.write_message_dask(
-            f" [{current_index}/{total_count}] [TRAINING YEAR PAIRS] Tile "
-            f"{tile_name}: valid bathymetry years={available_bathy_years}; "
-            f"using configured pairs={valid_training_year_pairs}.",
-            OUTPUTS,
-        )
-    return valid_training_year_pairs
+def _missing_required_tile_input(gridded_files: list, data_type: str) -> str | None:
+    """Return the reason a required BlueTopo or LiDAR input is missing."""
+    filenames = [Path(file).name.lower() for file in gridded_files]
+    if data_type == "prediction" and not any(
+        "bluetopo" in name or name.startswith("bt.") for name in filenames
+    ):
+        return "missing required BlueTopo data for prediction"
+    if data_type == "training" and not any("combined" in name for name in filenames):
+        return "missing required combined LiDAR data for training"
+    return None
 
 
 def _process_tile(
@@ -1402,57 +1283,60 @@ def _process_tile(
     subgrid_crs,
     overwrite_outputs: bool,
     year_ranges: list[tuple[int, int]],
+    target_crs: str,
+    target_res: float,
+    input_issues: dict[str, list[str]],
 ) -> pd.DataFrame:
-    """Process and save one complete tile inside one Dask worker."""
+    """Process one complete tile and log its Parquet outcome once."""
+    status = "SKIPPED"
+    outcome = ""
+    log_details = []
+    raster_errors = []
+    warped_filenames = []
+    output_existed = False
+    phase = "checking Parquet output"
 
-    expected_path = UPath(output_folder) / f"{tile_name}_{data_type}_clipped_data.parquet"
-
-    # Report an existing output even if its original source raster is no longer
-    # present in the current discovery results.
     try:
-        if expected_path.exists():
-            if overwrite_outputs:
-                Engine.write_message_dask(
-                    f" [{current_index}/{total_count}] [PARQUET OVERWRITE] "
-                    f"Existing Parquet will be replaced: {expected_path}",
-                    OUTPUTS,
-                )
+        expected_path = UPath(output_folder) / f"{tile_name}_{data_type}_clipped_data.parquet"
+        output_existed = expected_path.exists()
+        if output_existed and not overwrite_outputs:
+            phase = "reading existing Parquet statistics"
+            stats = _read_existing_nan_stats(expected_path, tile_name, is_aws)
+            if stats.empty:
+                outcome = f"existing Parquet has no rows: {expected_path}"
             else:
-                Engine.write_message_dask(
-                    f" [{current_index}/{total_count}] [EXISTS] Parquet already "
-                    f"exists: {expected_path}. Compiling statistics from existing data.",
-                    OUTPUTS,
-                )
-                return _read_existing_nan_stats(expected_path, tile_name, is_aws)
-    except Exception as e:
-        Engine.write_message_dask(
-            f" [{current_index}/{total_count}] [ERROR CHECKING OUTPUT] "
-            f"{expected_path}: {e}",
-            OUTPUTS,
-        )
-        return pd.DataFrame()
+                status = "EXISTS"
+                outcome = f"kept existing Parquet and compiled statistics: {expected_path}"
+            return stats
 
-    if not _has_required_tile_input(
-        gridded_files, data_type, tile_name, current_index, total_count
-    ):
-        return pd.DataFrame()
-
-    try:
-        gridded_df, point_crs = _subtile_process_gridded(
-            sub_grid, gridded_files, is_aws, subgrid_crs
-        )
-        valid_training_year_pairs = _training_year_pairs_for_tile(
-            gridded_df,
-            data_type,
-            year_ranges,
-            tile_name,
-            current_index,
-            total_count,
-        )
-        if data_type == "training" and not valid_training_year_pairs:
-            del gridded_df
+        phase = "checking required inputs"
+        missing_input = _missing_required_tile_input(gridded_files, data_type)
+        if missing_input:
+            outcome = missing_input
             return pd.DataFrame()
 
+        phase = "reading gridded rasters"
+        gridded_df, point_crs, warped_filenames = _subtile_process_gridded(
+            sub_grid, gridded_files, is_aws, subgrid_crs, target_crs, target_res,
+            input_issues, raster_errors,
+        )
+        valid_training_year_pairs = []
+        if data_type == "training":
+            phase = "selecting training year pairs"
+            available_bathy_years = _available_training_bathy_years(gridded_df)
+            valid_training_year_pairs = _available_training_year_pairs(
+                available_bathy_years, year_ranges
+            )
+            log_details.append(f"valid bathymetry years={available_bathy_years}")
+            if not valid_training_year_pairs:
+                outcome = f"no configured bathymetry pair available from {year_ranges}"
+                return pd.DataFrame()
+            log_details.append(f"training pairs={valid_training_year_pairs}")
+        elif gridded_df.empty:
+            outcome = "no valid gridded data on the subtile"
+            return pd.DataFrame()
+
+        phase = "sampling ungridded rasters"
         combined_df = _subtile_process_ungridded(
             sub_grid,
             ungridded_files,
@@ -1462,38 +1346,70 @@ def _process_tile(
             subgrid_crs,
             point_crs,
             data_type,
+            input_issues,
+            raster_errors,
             valid_training_year_pairs,
         )
+        if combined_df.empty:
+            outcome = "no valid data assembled"
+            return pd.DataFrame()
 
-        # Save and calculate final table statistics
-        stats = _save_combined_data(
-            combined_df=combined_df,
-            output_folder=output_folder,
-            data_type=data_type,
-            tile_id=tile_name,
-            is_aws=is_aws,
-            local_tmp_dir=local_tmp_dir,
-            current_index=current_index,
-            total_count=total_count,
-            verbose=verbose,
-            training_year_pairs=valid_training_year_pairs,
-            year_ranges=year_ranges,
+        phase = "validating output columns"
+        combined_df = _prepare_combined_output(
+            combined_df, data_type, tile_name, valid_training_year_pairs,
+            year_ranges, input_issues, log_details, verbose,
         )
-        if stats is not None and not stats.empty:
-            stats.attrs["created_parquet"] = True
-            stats.attrs["parquet_path"] = str(expected_path)
-            stats.attrs["raster_crs"] = (
-                point_crs.to_wkt()
-                if point_crs is not None and hasattr(point_crs, "to_wkt")
-                else point_crs
-            )
-        del gridded_df, combined_df
+        if combined_df.empty:
+            outcome = "required output variables did not pass validation"
+            return pd.DataFrame()
+
+        phase = "preparing Parquet statistics"
+        stats = _create_nan_stats_csv(combined_df, tile_name)
+        stats.attrs["created_parquet"] = True
+        stats.attrs["parquet_path"] = str(expected_path)
+        stats.attrs["raster_crs"] = (
+            point_crs.to_wkt()
+            if point_crs is not None and hasattr(point_crs, "to_wkt")
+            else point_crs
+        )
+        if verbose:
+            log_details.append(f"columns={list(combined_df.columns)}")
+        dimensions = f"{len(combined_df):,} rows, {len(combined_df.columns):,} columns"
+
+        phase = f"writing Parquet to {expected_path}"
+        _save_combined_data(combined_df, expected_path, is_aws, local_tmp_dir, log_details)
+        status = "SUCCESS"
+        action = "replaced" if output_existed else "created"
+        outcome = f"{action} Parquet ({dimensions}): {expected_path}"
         return stats
 
     except Exception as e:
-        Engine.write_message_dask(f"ERROR: Error processing tile {tile_name}: {e}", OUTPUTS)
+        status = "ERROR"
+        outcome = f"{phase} failed: {type(e).__name__}: {e}"
         return pd.DataFrame()
     finally:
+        if overwrite_outputs and output_existed and outcome and status != "SUCCESS":
+            try:
+                expected_path.unlink()
+            except FileNotFoundError:
+                log_details.append(f"previous Parquet already absent: {expected_path}")
+            except Exception as e:
+                status = "ERROR"
+                log_details.append(f"could not delete previous Parquet {expected_path}: {e}")
+            else:
+                log_details.append(f"deleted previous Parquet: {expected_path}")
+        if warped_filenames:
+            warped = ", ".join(warped_filenames) if verbose else str(len(warped_filenames))
+            log_details.append(f"warped rasters={warped}")
+        if raster_errors:
+            shown_errors = raster_errors if verbose else raster_errors[:2]
+            log_details.append(f"{len(raster_errors)} raster errors ({', '.join(shown_errors)})")
+        summary = " | ".join([outcome, *log_details])
+        Engine.write_message_dask(
+            f"[{current_index}/{total_count}] [{status}] {data_type} tile "
+            f"{tile_name} | {' '.join(summary.splitlines())}",
+            OUTPUTS,
+        )
         gc.collect()
 
 
@@ -1504,12 +1420,24 @@ class SubgridTilingEngine(Engine):
         self,
         param_lookup: dict,
         output_prefix: str | bool = False,
+        create_tiff_files: bool = False,
+        *,
+        n_workers: int = 16,
+        threads_per_worker: int = 2,
+        tile_batch_size: int | None = None,
     ) -> None:
         """Initialize paths, configurations, and environment variables"""
 
         super().__init__()
         self.param_lookup = param_lookup
         self.output_prefix = output_prefix
+        self.create_tiff_files = create_tiff_files
+        self.n_workers = max(1, n_workers)
+        self.threads_per_worker = max(1, threads_per_worker)
+        if tile_batch_size is None:
+            tile_batch_size = self.n_workers * self.threads_per_worker
+        # Keep the existing setting name for the maximum number of in-flight tile tasks.
+        self.tile_batch_size = max(1, tile_batch_size)
 
         # Setup local temp dir mapping to ensure EC2 limits aren't exceeded
         self.local_tmp_dir = pathlib.Path(str(Path.home() / "hydro_health_local_tmp" / "subgrid_tmp"))
@@ -1650,43 +1578,7 @@ class SubgridTilingEngine(Engine):
 
         return gridded_files, ungridded_files
 
-    def _collect_tile_batch(
-        self,
-        tasks: list,
-        valid_results: list,
-        created_parquet_count: int,
-    ) -> int:
-        """Collect completed tile results and create scheduled GeoTIFFs."""
-        if not tasks:
-            return created_parquet_count
-
-        for result in dask.compute(*tasks):
-            if result is not None and not result.empty:
-                if result.attrs.get("created_parquet", False):
-                    created_parquet_count += 1
-                    if (
-                        self.multiband_geotiff_every > 0
-                        and (created_parquet_count - 1)
-                        % self.multiband_geotiff_every
-                        == 0
-                    ):
-                        dask.compute(
-                            dask.delayed(
-                                _create_multiband_geotiff_from_parquet
-                            )(
-                                parquet_path=result.attrs["parquet_path"],
-                                raster_crs=result.attrs["raster_crs"],
-                                is_aws=self.is_aws,
-                                local_tmp_dir=str(self.local_tmp_dir),
-                                created_sequence=created_parquet_count,
-                                overwrite_outputs=self.overwrite,
-                            )
-                        )
-                valid_results.append(result)
-
-        return created_parquet_count
-
-    def _submit_tile_batches(
+    def _submit_tile_tasks(
         self,
         sub_grids: gpd.GeoDataFrame,
         gridded_files: list,
@@ -1695,56 +1587,116 @@ class SubgridTilingEngine(Engine):
         data_type: str,
         verbose_workers: bool,
     ) -> list[pd.DataFrame]:
-        """Schedule tile tasks in batches and collect their results."""
-        valid_results = []
-        pending_tasks = []
-        created_parquet_count = 0
+        """Run a rolling queue and return statistics in subgrid order."""
         total_tiles = len(sub_grids)
         subgrid_crs = sub_grids.crs.to_wkt() if sub_grids.crs is not None else None
 
-        for i, (_, sub_grid) in enumerate(sub_grids.iterrows()):
-            tile_name = str(sub_grid['tile_id'])
-            output_folder = output_dir / tile_name
+        def tile_tasks():
+            """Build task arguments only as the queue has space."""
+            for i, (_, sub_grid) in enumerate(sub_grids.iterrows()):
+                tile_name = str(sub_grid['tile_id'])
+                output_folder = output_dir / tile_name
 
-            original_tile = str(sub_grid['original_tile'])
-            tile_pattern = re.compile(
-                rf"(?:^|_){re.escape(original_tile)}(?:_|\.)", re.IGNORECASE
-            )
-            tile_gridded_files = [
-                f for f in gridded_files if tile_pattern.search(Path(f).name)
-            ]
-            tile_ungridded_files = _files_intersecting_tile(
-                sub_grid.geometry.bounds, subgrid_crs, ungridded_catalog
-            )
-
-            pending_tasks.append(dask.delayed(_process_tile)(
-                sub_grid=sub_grid,
-                gridded_files=tile_gridded_files,
-                ungridded_files=tile_ungridded_files,
-                static_patterns=self.static_patterns,
-                is_aws=self.is_aws,
-                output_folder=str(output_folder),
-                data_type=data_type,
-                tile_name=tile_name,
-                local_tmp_dir=str(self.local_tmp_dir),
-                current_index=i + 1,
-                total_count=total_tiles,
-                verbose=verbose_workers,
-                subgrid_crs=subgrid_crs,
-                overwrite_outputs=self.overwrite,
-                year_ranges=self.year_ranges,
-            ))
-
-            if len(pending_tasks) >= self.tile_batch_size:
-                created_parquet_count = self._collect_tile_batch(
-                    pending_tasks, valid_results, created_parquet_count
+                original_tile = str(sub_grid['original_tile'])
+                tile_pattern = re.compile(
+                    rf"(?:^|_){re.escape(original_tile)}(?:_|\.)", re.IGNORECASE
                 )
-                pending_tasks.clear()
+                tile_gridded_files = [
+                    f for f in gridded_files if tile_pattern.search(Path(f).name)
+                ]
+                tile_ungridded_files, input_issues = _files_intersecting_tile(
+                    sub_grid.geometry.bounds, subgrid_crs, ungridded_catalog, original_tile
+                )
 
-        self._collect_tile_batch(
-            pending_tasks, valid_results, created_parquet_count
-        )
-        return valid_results
+                yield dask.delayed(_process_tile, pure=False)(
+                    sub_grid=sub_grid,
+                    gridded_files=tile_gridded_files,
+                    ungridded_files=tile_ungridded_files,
+                    static_patterns=self.static_patterns,
+                    is_aws=self.is_aws,
+                    output_folder=str(output_folder),
+                    data_type=data_type,
+                    tile_name=tile_name,
+                    local_tmp_dir=str(self.local_tmp_dir),
+                    current_index=i + 1,
+                    total_count=total_tiles,
+                    verbose=verbose_workers,
+                    subgrid_crs=subgrid_crs,
+                    overwrite_outputs=self.overwrite,
+                    year_ranges=self.year_ranges,
+                    target_crs=str(self.target_crs),
+                    target_res=self.target_res,
+                    input_issues=input_issues,
+                )
+
+        tasks = tile_tasks()
+        pending = {}
+        completed = as_completed(loop=self.client.loop)
+        results_by_index = {}
+        submitted = 0
+        processed = 0
+        next_progress = 250
+
+        try:
+            initial_tasks = list(islice(tasks, self.tile_batch_size))
+            if initial_tasks:
+                futures = self.client.compute(initial_tasks)
+                pending.update((future, index) for index, future in enumerate(futures))
+                completed.update(futures)
+                submitted = len(futures)
+
+            for finished in completed.batches():
+                # Submit enough work to fill the newly available slots.
+                new_tasks = list(islice(tasks, len(finished)))
+                if new_tasks:
+                    futures = self.client.compute(new_tasks)
+                    pending.update((future, index) for index, future in enumerate(futures, submitted))
+                    completed.update(futures)
+                    submitted += len(futures)
+
+                for future, result in zip(finished, self.client.gather(finished)):
+                    index = pending.pop(future)
+                    future.release()
+                    if result is not None and not result.empty:
+                        results_by_index[index] = result
+
+                processed += len(finished)
+                if processed >= next_progress or processed == total_tiles:
+                    self.write_message(
+                        f"{data_type.upper()}: {submitted:,} of {total_tiles:,} submitted, "
+                        f"{processed:,} processed, {submitted - processed:,} in flight.",
+                        OUTPUTS,
+                    )
+                    next_progress = (processed // 250 + 1) * 250
+        finally:
+            for future in pending:
+                future.release()
+
+        return [results_by_index[index] for index in sorted(results_by_index)]
+
+    def _write_multiband_geotiffs(self, results: list[pd.DataFrame]) -> None:
+        """Write selected GeoTIFFs after tiling, with one conversion in flight."""
+        interval = self.multiband_geotiff_every
+        if interval <= 0:
+            return
+
+        new_results = (result for result in results if result.attrs.get("created_parquet"))
+        for sequence, result in enumerate(new_results, 1):
+            if (sequence - 1) % interval == 0:
+                future = self.client.submit(
+                    _create_multiband_geotiff_from_parquet,
+                    parquet_path=result.attrs["parquet_path"],
+                    raster_crs=result.attrs["raster_crs"],
+                    is_aws=self.is_aws,
+                    local_tmp_dir=str(self.local_tmp_dir),
+                    created_sequence=sequence,
+                    overwrite_outputs=self.overwrite,
+                    pure=False,
+                )
+                try:
+                    future.result()
+                finally:
+                    future.release()
 
     def _process_pipeline(self, raster_dirs: list, output_dir: UPath, data_type: str, verbose_workers: bool = False) -> None:
         """Submit whole-tile tasks so large raster arrays remain on workers."""
@@ -1788,13 +1740,13 @@ class SubgridTilingEngine(Engine):
         else:
             geotiff_message = "Multiband GeoTIFF creation is disabled."
         self.write_message(
-            f"Submitting {total_tiles} whole-tile tasks in batches of "
-            f"{self.tile_batch_size}. Raster arrays remain inside workers. "
+            f"Submitting {total_tiles} whole-tile tasks with up to "
+            f"{self.tile_batch_size} in flight. Raster arrays remain inside workers. "
             f"Overwrite outputs: {self.overwrite}. {geotiff_message}",
             OUTPUTS,
         )
 
-        valid_results = self._submit_tile_batches(
+        valid_results = self._submit_tile_tasks(
             sub_grids,
             gridded_files,
             ungridded_catalog,
@@ -1802,6 +1754,8 @@ class SubgridTilingEngine(Engine):
             data_type,
             verbose_workers,
         )
+
+        self._write_multiband_geotiffs(valid_results)
 
         # Concatenate returned dataframes to construct final stats summary
         if valid_results:
@@ -1818,34 +1772,32 @@ class SubgridTilingEngine(Engine):
         env = self.param_lookup.get('env', 'local')
 
         try:
-            n_workers = max(1, int(os.environ.get("SUBGRID_N_WORKERS", "16")))
             memory_limit = os.environ.get(
                 "SUBGRID_WORKER_MEMORY_LIMIT", "7GB"
             )
-            self.tile_batch_size = max(
-                1, int(os.environ.get("SUBGRID_TILE_BATCH_SIZE", str(n_workers)))
-            )
-            self.multiband_geotiff_every = max(
-                0, int(os.environ.get("SUBGRID_GEOTIFF_EVERY", "1"))
-            ) 
+            self.multiband_geotiff_every = 0
+            if self.create_tiff_files:
+                self.multiband_geotiff_every = max(
+                    0, int(os.environ.get("SUBGRID_GEOTIFF_EVERY", "1"))
+                )
 
             self.setup_dask(
                 env,
-                n_workers=n_workers,
-                threads_per_worker=2,
+                n_workers=self.n_workers,
+                threads_per_worker=self.threads_per_worker,
                 memory_limit=memory_limit,
             )
 
             for eco_region in self.param_lookup['eco_regions'].value:
                 self._resolve_paths(eco_region) 
 
-                # Process Prediction Data
-                self._process_pipeline(
-                    raster_dirs=[self.prediction_out_dir], 
-                    output_dir=self.prediction_tiles_dir, 
-                    data_type="prediction",
-                    verbose_workers=False  # Controls task-level logging verbosity
-                )
+                # # Process Prediction Data
+                # self._process_pipeline(
+                #     raster_dirs=[self.prediction_out_dir], 
+                #     output_dir=self.prediction_tiles_dir, 
+                #     data_type="prediction",
+                #     verbose_workers=False  # Controls task-level logging verbosity
+                # )
 
                 # Process Training Data
                 self._process_pipeline(
