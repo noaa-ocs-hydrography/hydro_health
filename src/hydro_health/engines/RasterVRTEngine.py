@@ -312,7 +312,7 @@ class RasterVRTEngine(Engine):
             output_geotiffs[provider] = {
                 'tiles': tile_paths,
                 'nodata_val': provider_nodata[provider],
-                'primary_crs': 'EPSG:32617'
+                'primary_crs': self.target_crs
             }
 
         return output_geotiffs
@@ -372,7 +372,7 @@ class RasterVRTEngine(Engine):
             output_geotiffs[provider] = {
                 'tiles': tile_paths,
                 'nodata_val': provider_nodata[provider],
-                'primary_crs': 'EPSG:32617'
+                'primary_crs': self.target_crs
             }
 
         return output_geotiffs

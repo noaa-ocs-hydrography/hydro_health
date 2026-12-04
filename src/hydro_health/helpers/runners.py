@@ -62,10 +62,13 @@ def run_grid_digital_coast(param_lookup: dict[dict], output_prefix: str) -> None
     """Entry poiint for gridding DigitalCoast tiles to BlueTopo polygons"""
 
     engine = GridDigitalCoastEngine(param_lookup)
-    engine.run(output_prefix)
+    engine.run(output_prefix, data_type='DigitalCoast')
 
     engine = GridDigitalCoastEngine(param_lookup)
-    engine.run(output_prefix, manual_downloads=True)
+    engine.run(output_prefix, data_type='Digital_Coast_Manual_Downloads')
+
+    engine = GridDigitalCoastEngine(param_lookup)
+    engine.run(output_prefix, data_type='DistanceToShore')
 
 
 def run_laz_conversion_engine(tiles: gpd.GeoDataFrame, outputs: str) -> None:
