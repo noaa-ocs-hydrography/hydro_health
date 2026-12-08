@@ -1,7 +1,5 @@
 import pathlib
 import geopandas as gpd
-import cProfile
-import pstats
 
 from hydro_health.engines.BlueTopoEngine import BlueTopoEngine
 from hydro_health.engines.BatchTilingEngine import BatchTilingEngine
@@ -32,11 +30,17 @@ INPUTS = pathlib.Path(__file__).parents[3] / 'inputs'
 OUTPUTS = pathlib.Path(__file__).parents[3] / 'outputs'
 
 
-def  run_bluetopo_tile_engine(tiles: gpd.GeoDataFrame, param_lookup: dict[dict], output_prefix: str, resolution: list[int]) -> None:
+"""
+Engine base class has been setup to automatically call cProfile options during base class run() method.
+Additional runner parameters: cprofile_enabled, cprofile_sort_by, cprofile_lines, cprofile_filter=None
+"""
+
+
+def run_bluetopo_tile_engine(tiles: gpd.GeoDataFrame, param_lookup: dict[dict], output_prefix: str, resolution: list[int]) -> None:
     """Entry point for parallel processing of BlueTopo tiles"""
 
     engine = BlueTopoEngine(param_lookup)
-    engine.run(tiles, output_prefix, resolution)
+    engine.run(tiles, output_prefix, resolution)  
 
 
 def run_raster_mask_engine(param_lookup:dict[dict], output_prefix: str, pilot_mode: bool) -> None:
@@ -88,113 +92,57 @@ def run_metadata_engine(tiles: gpd.GeoDataFrame, param_lookup: dict[dict], outpu
 def run_prediction_rasters_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
     """Entry point for running the model data preprocessor"""
 
-    profiler = cProfile.Profile()
-    profiler.enable()
-    
     processor = PredictionRastersEngine(param_lookup, output_prefix) 
-    
     processor.run()
-    profiler.disable()
-    stats = pstats.Stats(profiler)
-    stats.strip_dirs().sort_stats('cumulative').print_stats(10)
-    
+
 
 def run_lidar_gap_fill_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
     """Entry point for running the model data preprocessor"""
 
-    profiler = cProfile.Profile()
-    profiler.enable()
-    
     processor = LidarGapFillEngine(param_lookup, output_prefix) 
-    
-    processor.run()
-    profiler.disable()
-    stats = pstats.Stats(profiler)
-    stats.strip_dirs().sort_stats('cumulative').print_stats(10)  
+    processor.run()  
 
 
 def run_terrain_products_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
     """Entry point for running the model data preprocessor"""
 
-    profiler = cProfile.Profile()
-    profiler.enable()
-    
-    processor = TerrainProductsEngine(param_lookup, output_prefix) 
-    
+    processor = TerrainProductsEngine(param_lookup, output_prefix)  
     processor.run()
-    profiler.disable()
-    stats = pstats.Stats(profiler)
-    stats.strip_dirs().sort_stats('cumulative').print_stats(10) 
 
 
 def run_training_rasters_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
     """Entry point for running the model data preprocessor"""
 
-    profiler = cProfile.Profile()
-    profiler.enable()
-    
     processor = TrainingRastersEngine(param_lookup, output_prefix) 
-    
     processor.run()
-    profiler.disable()
-    stats = pstats.Stats(profiler)
-    stats.strip_dirs().sort_stats('cumulative').print_stats(10)    
-
+  
 
 def run_subgrid_tiling_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
     """Entry point for running the model data preprocessor"""
 
-    profiler = cProfile.Profile()
-    profiler.enable()
-    
     processor = SubgridTilingEngine(param_lookup, output_prefix) 
-    
     processor.run()
-    profiler.disable()
-    stats = pstats.Stats(profiler)
-    stats.strip_dirs().sort_stats('cumulative').print_stats(10)  
 
 
 def run_data_prep_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
     """Entry point for running the model data preprocessor"""
 
-    profiler = cProfile.Profile()
-    profiler.enable()
-
     processor = DataPrepEngine(param_lookup, output_prefix)
-
     processor.run()
-    profiler.disable()
-    stats = pstats.Stats(profiler)
-    stats.strip_dirs().sort_stats('cumulative').print_stats(10)     
 
 
 def run_xgboost_modeling_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
     """Entry point for running the XGBoost modeling engine"""
 
-    profiler = cProfile.Profile()
-    profiler.enable()
-
     processor = XGBoostModelingEngine(param_lookup, output_prefix)
-
-    processor.run()
-    profiler.disable()
-    stats = pstats.Stats(profiler)
-    stats.strip_dirs().sort_stats('cumulative').print_stats(10)         
+    processor.run()      
 
 
 def run_batch_tiling_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
     """Entry point for running the model data preprocessor"""
 
-    profiler = cProfile.Profile()
-    profiler.enable()
-    
     processor = BatchTilingEngine(param_lookup, output_prefix) 
-    
     processor.run()
-    profiler.disable()
-    stats = pstats.Stats(profiler)
-    stats.strip_dirs().sort_stats('cumulative').print_stats(10)
 
 
 def run_distance_to_shore_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
@@ -213,16 +161,8 @@ def run_distance_to_shore_engine(param_lookup: dict[dict], output_prefix: str|bo
 def run_ml_raster_export_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
     """Entry point for running the model data preprocessor"""
 
-    profiler = cProfile.Profile()
-    profiler.enable()
-
     processor = MLRasterExportEngine(param_lookup, output_prefix)
-
     processor.run()
-    profiler.disable()
-    stats = pstats.Stats(profiler)
-    stats.strip_dirs().sort_stats('cumulative').print_stats(10)  
-
 
 def run_raster_vrt_engine(param_lookup: dict[str], output_prefix: str | bool) -> None:
     """Entry point for building VRT files for BlueTopo and Digital Coast data"""
