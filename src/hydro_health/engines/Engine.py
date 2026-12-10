@@ -432,7 +432,7 @@ class Engine:
         with open(pathlib.Path(output_folder) / 'log_prints.txt', 'a') as writer:
             writer.write(message + '\n')        
 
-    def write_run_manifest(self, subfolder: pathlib.Path, extra_info: dict|bool=False):
+    def write_run_manifest(self, subfolder: pathlib.Path, extra_info: dict|bool=False, file_type: str=None):
         """Writes a single manifest for the entire Engine execution."""
 
         end_time = time.time()
@@ -446,8 +446,9 @@ class Engine:
         }
         if extra_info:
             manifest.update(extra_info)
-        
-        manifest_path = subfolder / f"_manifest_{self.__class__.__name__}.json"
+
+        manifest_name = f'{self.__class__.__name__}_{file_type}' if file_type else self.__class__.__name__
+        manifest_path = subfolder / f"_manifest_{manifest_name}.json"
         print(f'- Writing run manifest: {manifest_path}')
         if self.param_lookup['env'] == 'aws':
             s3 = boto3.client('s3')
