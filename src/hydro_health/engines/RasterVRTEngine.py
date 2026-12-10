@@ -149,9 +149,9 @@ class RasterVRTEngine(Engine):
                 nodata = -9999.0
 
             if data_type == 'BlueTopo':
-                # Build native UTM VRT strictly within matched CRS group (No projection difference allowed)
                 vrt_options = gdal.BuildVRTOptions(
-                    resampleAlg='bilinear',
+                    resampleAlg='near',
+                    resolution='highest',
                     allowProjectionDifference=False,
                     srcNodata=nodata,
                     VRTNodata=nodata
@@ -165,16 +165,24 @@ class RasterVRTEngine(Engine):
                 )
             else:
                 vrt_options = gdal.BuildVRTOptions(
-                    resampleAlg='bilinear',
+                    resampleAlg='near',
                     allowProjectionDifference=True,
                     srcNodata=nodata,
                     VRTNodata=nodata
                 )
 
             vrt_ds = gdal.BuildVRT(str(vrt_filename), tifs, options=vrt_options)
-            # Add statistics for AGS viewing support
             if vrt_ds is not None:
-                vrt_ds.GetRasterBand(1).ComputeStatistics(True)
+                try:
+                    # DistanceToShore rasters are masked to water-only and can be sparse;
+                    # compute exact stats directly
+                    approx_ok = (data_type != 'DistanceToShore')
+                    vrt_ds.GetRasterBand(1).ComputeStatistics(approx_ok)
+                except RuntimeError:
+                    try:
+                        vrt_ds.GetRasterBand(1).ComputeStatistics(False)
+                    except RuntimeError as e:
+                        print(f" - Warning: Skipping statistics for {vrt_filename.name} ({e})")
                 vrt_ds.FlushCache()
                 vrt_ds = None
             if self.param_lookup['env'] == 'aws' and vrt_filename.exists():
