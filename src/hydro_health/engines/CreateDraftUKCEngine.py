@@ -1,3 +1,8 @@
+"""Build AIS rasters for the ecoregions selected by the Hydro Health runner."""
+
+if __name__ == "__main__":
+    raise SystemExit("Run this engine through the Hydro Health runner (_run_hydro_health.py).")
+
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
@@ -8,7 +13,6 @@ from tempfile import TemporaryDirectory
 
 import fiona
 import geopandas as gpd
-from hydro_health.engines import CreateHurricaneLayerEngine
 import numpy as np
 import pandas as pd
 import rasterio
@@ -771,14 +775,3 @@ class CreateDraftUKCEngine(Engine):
             )
 
         self.write_message("Finished processing the selected ecoregions.", OUTPUTS)
-
-if __name__ == '__main__':
-    profiler = cProfile.Profile()
-    profiler.enable()
-
-    engine = CreateDraftUKCEngine()
-    engine.run()
-
-    profiler.disable()
-    stats = pstats.Stats(profiler)
-    stats.strip_dirs().sort_stats('cumulative').print_stats(10)  
