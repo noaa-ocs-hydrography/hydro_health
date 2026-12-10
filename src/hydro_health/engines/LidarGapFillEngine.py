@@ -1,6 +1,7 @@
 """Class engine for iteratively filling gaps in bathymetric/lidar raster data using Dask and Xarray."""
 
-import os
+from contextlib import ExitStack
+import math
 import shutil
 import tempfile
 import pathlib
@@ -11,6 +12,13 @@ import re
 import numpy as np
 import xarray as xr
 import rioxarray
+import rasterio
+from rasterio.crs import CRS
+from rasterio.enums import Resampling
+from rasterio.shutil import copy as copy_raster
+from rasterio.transform import from_origin
+from rasterio.vrt import WarpedVRT
+from rasterio.warp import transform_bounds
 import dask
 from scipy.ndimage import uniform_filter, binary_fill_holes
 from upath import UPath
@@ -50,14 +58,83 @@ def _chunked_fill_holes(block: np.ndarray) -> np.ndarray:
     """
     return binary_fill_holes(block.astype(bool))
 
+
+def _matches_target_grid(crs, transform, target_crs, target_res) -> bool:
+    """Check for a north-up raster on the shared target pixel grid."""
+    return (
+        crs == target_crs
+        and transform.a == target_res
+        and transform.e == -target_res
+        and transform.b == 0
+        and transform.d == 0
+        and abs(transform.c / target_res - round(transform.c / target_res)) < 1e-9
+        and abs(transform.f / target_res - round(transform.f / target_res)) < 1e-9
+    )
+
+
+def _raster_matches_target(path: str, target_crs, target_res) -> bool:
+    try:
+        with rasterio.open(path) as source:
+            return _matches_target_grid(source.crs, source.transform, target_crs, target_res)
+    except rasterio.errors.RasterioIOError:
+        return False
+
+
+def _warp_to_target_grid(source, target_crs, target_res):
+    """Build a block-readable view on the shared target grid."""
+    if source.crs is None:
+        raise ValueError(f"Source raster has no CRS: {source.name}")
+
+    left, bottom, right, top = transform_bounds(source.crs, target_crs, *source.bounds)
+    first_col = math.floor(left / target_res)
+    last_col = math.ceil(right / target_res)
+    first_row = math.floor(-top / target_res)
+    last_row = math.ceil(-bottom / target_res)
+    return WarpedVRT(
+        source,
+        crs=target_crs,
+        transform=from_origin(first_col * target_res, -first_row * target_res, target_res, target_res),
+        width=last_col - first_col,
+        height=last_row - first_row,
+        resampling=Resampling.bilinear,
+        dtype="float32",
+        nodata=np.nan,
+    )
+
+
+def _publish_target_raster(input_path, output_path, task_tmp_dir, publish_to_s3, target_crs, target_res):
+    """Publish an existing raster, warping it locally when its grid differs."""
+    staged_path = input_path
+    with rasterio.open(input_path) as source:
+        if not _matches_target_grid(source.crs, source.transform, target_crs, target_res):
+            staged_path = str(Path(task_tmp_dir) / "target_grid.tif")
+            with _warp_to_target_grid(source, target_crs, target_res) as warped:
+                copy_raster(
+                    warped, staged_path, driver="GTiff", compress="LZW",
+                    tiled=True, BIGTIFF="IF_SAFER",
+                )
+
+    if publish_to_s3 and staged_path.startswith("s3://"):
+        s3fs.S3FileSystem().copy(staged_path, output_path)
+    elif publish_to_s3:
+        s3fs.S3FileSystem().put(staged_path, output_path)
+    else:
+        shutil.copyfile(staged_path, output_path)
+
+
+
 def _process_gap_fill(params: list) -> tuple:
     """Worker function: Performs iterative focal fill on a single raster using Dask and rioxarray."""
-    input_path, output_path, max_iters, chunk_size, local_tmp_dir, is_aws = params
+    (input_path, output_path, max_iters, chunk_size, local_tmp_dir,
+     is_aws, overwrite, is_dts, target_crs, target_res) = params
+    target_crs = CRS.from_user_input(target_crs)
     raster_name = Path(input_path).name
     expected_path = UPath(output_path)
     
-    # Implicit skip pattern - verify if output already exists before doing any work
-    if expected_path.exists():
+    # An existing raster can be reused only if its grid meets the current settings.
+    if not overwrite and expected_path.exists() and _raster_matches_target(
+        output_path, target_crs, target_res
+    ):
         Engine.write_message_dask(f"[SKIP] Gap fill already processed for {raster_name}. Output exists.", OUTPUTS)
         return True, str(output_path)
         
@@ -67,22 +144,24 @@ def _process_gap_fill(params: list) -> tuple:
         try:
             da_chunk = {"x": chunk_size, "y": chunk_size}
             
-            with rioxarray.open_rasterio(input_path, chunks=da_chunk) as ds:
-                nodata = ds.rio.nodata
+            with rioxarray.open_rasterio(input_path, chunks=da_chunk, masked=is_dts) as ds:
                 da = ds.isel(band=0).astype("float32")
-                
-                # Mask 1: Land/Surface Mask
-                land_mask = (da > 0)
-                if nodata is not None:
-                    if isinstance(nodata, (float, np.floating)) and np.isnan(nodata):
-                        land_mask = land_mask & da.notnull()
-                        da = da.where(da.notnull() & (da != 0.0))
-                    else:
-                        land_mask = land_mask & (da != nodata)
-                        da = da.where((da != nodata) & (da != 0.0))
+                if is_dts:
+                    # Distance to shore can be positive or zero.
+                    da = da.where(np.isfinite(da) & (da >= 0))
                 else:
-                    da = da.where(da != 0.0)
-                    
+                    nodata = ds.rio.nodata
+                    land_mask = (da > 0)
+                    if nodata is not None:
+                        if isinstance(nodata, (float, np.floating)) and np.isnan(nodata):
+                            land_mask = land_mask & da.notnull()
+                            da = da.where(da.notnull() & (da != 0.0))
+                        else:
+                            land_mask = land_mask & (da != nodata)
+                            da = da.where((da != nodata) & (da != 0.0))
+                    else:
+                        da = da.where(da != 0.0)
+
                 # Skip if empty
                 if not da.notnull().any().compute().item():
                     detailed_msg = f"Skipped {raster_name} - no valid data remaining."
@@ -103,10 +182,7 @@ def _process_gap_fill(params: list) -> tuple:
                 nan_mask_da = ~valid_mask_da
                 interior_gaps_exist = (nan_mask_da & allowed_da).any().compute(scheduler='single-threaded').item()
                 
-                if not interior_gaps_exist:
-                    Engine.write_message_dask(f"[INFO] No interior gaps in {raster_name}. Applying simple masks.", OUTPUTS)
-                    da = da.where(~land_mask)
-                else:
+                if interior_gaps_exist:
                     for _ in range(max_iters):
                         da_prev = da
                         window_size = 5
@@ -125,36 +201,27 @@ def _process_gap_fill(params: list) -> tuple:
                         da = xr.where(np.isnan(da_prev), da_filled, da_prev)
 
                     da = da.where(allowed_da)
-                    da = da.where(~land_mask)
+                else:
+                    Engine.write_message_dask(f"[INFO] No interior gaps in {raster_name}.", OUTPUTS)
 
-                # Ensure < 0 logic remains intact
-                da = da.where(da < 0, np.nan)
+                if not is_dts:
+                    da = da.where(~land_mask & (da < 0))
                 da = da.expand_dims(dim="band")
                 da.rio.write_crs(ds.rio.crs, inplace=True)
                 da.rio.write_transform(ds.rio.transform(), inplace=True)
                 da.rio.write_nodata(np.nan, inplace=True)
                 
-                tmp_dst_path = str(output_path)
-                if is_aws or expected_path.protocol == "s3":
-                    tmp_dst_path = str(Path(task_tmp_dir) / "filled_tmp.tif")
-
+                publish_to_s3 = is_aws or expected_path.protocol == "s3"
+                on_target_grid = _matches_target_grid(ds.rio.crs, ds.rio.transform(), target_crs, target_res)
+                needs_staging = publish_to_s3 or not on_target_grid
+                filled_path = str(Path(task_tmp_dir) / "filled_tmp.tif") if needs_staging else output_path
                 with dask.config.set(scheduler='single-threaded'):
-                    da.rio.to_raster(tmp_dst_path, lock=False, compress='LZW')
+                    da.rio.to_raster(filled_path, lock=False, compress="LZW", recalc_transform=False)
 
-                # Push to target destination
-                if is_aws or expected_path.protocol == "s3":
-                    fs = s3fs.S3FileSystem()
-                    fs.put(tmp_dst_path, str(output_path))
-                else:
-                    if tmp_dst_path != str(output_path):
-                        shutil.copyfile(tmp_dst_path, str(output_path))
-
-                # Explicitly delete temp file immediately to free EC2 disk space
-                if tmp_dst_path != str(output_path) and Path(tmp_dst_path).exists():
-                    try:
-                        os.remove(tmp_dst_path)
-                    except Exception as e:
-                        Engine.write_message_dask(f"Failed to explicitly delete temp file {tmp_dst_path}: {e}", OUTPUTS)
+                if needs_staging:
+                    _publish_target_raster(
+                        filled_path, output_path, task_tmp_dir, publish_to_s3, target_crs, target_res,
+                    )
 
                 return True, f"Gap fill complete for: {raster_name}"
 
@@ -165,11 +232,15 @@ def _process_gap_fill(params: list) -> tuple:
 
 def _process_combine_group(params: list) -> tuple:
     """Worker function: Combines and averages multiple overlapping Lidar datasets."""
-    group_files, output_path, chunk_size, local_tmp_dir, is_aws = params
+    (group_files, output_path, chunk_size, local_tmp_dir,
+     is_aws, overwrite, is_dts, target_crs, target_res) = params
+    target_crs = CRS.from_user_input(target_crs)
     expected_path = UPath(output_path)
     
-    # Implicit skip pattern
-    if expected_path.exists():
+    # An existing raster can be reused only if its grid meets the current settings.
+    if not overwrite and expected_path.exists() and _raster_matches_target(
+        output_path, target_crs, target_res
+    ):
         Engine.write_message_dask(f"[SKIP] Combined Lidar already processed. Output exists: {output_path}", OUTPUTS)
         return True, f"Already exists: {output_path}"
         
@@ -177,72 +248,78 @@ def _process_combine_group(params: list) -> tuple:
     Engine.write_message_dask(f"Starting combine task for {file_count} files -> {output_path}", OUTPUTS)
     
     try:
-        if file_count == 1:
-            single_file = group_files[0]
-            if is_aws or expected_path.protocol == "s3":
-                fs = s3fs.S3FileSystem()
-                fs.copy(single_file, str(output_path))
-            else:
-                shutil.copyfile(single_file, str(output_path))
-            return True, f"Copied single dataset to {output_path}"
-            
-        with tempfile.TemporaryDirectory(dir=local_tmp_dir) as task_tmp_dir:
+        publish_to_s3 = is_aws or expected_path.protocol == "s3"
+        with tempfile.TemporaryDirectory(dir=local_tmp_dir) as task_tmp_dir, ExitStack() as rasters:
+            if file_count == 1:
+                _publish_target_raster(
+                    group_files[0], output_path, task_tmp_dir, publish_to_s3, target_crs, target_res,
+                )
+                return True, f"Saved single dataset to {output_path}"
+
             das = []
-            for p in group_files:
-                da = rioxarray.open_rasterio(p, chunks={"x": chunk_size, "y": chunk_size})
-                if da.rio.nodata is not None:
-                    da = da.where(da != da.rio.nodata)
-                da = da.where(da != 0.0)
-                da = da.assign_coords(x=np.round(da.x, decimals=4), y=np.round(da.y, decimals=4))
+            for path in group_files:
+                source = rasters.enter_context(rasterio.open(path))
+                if not _matches_target_grid(source.crs, source.transform, target_crs, target_res):
+                    source = rasters.enter_context(_warp_to_target_grid(source, target_crs, target_res))
+                da = rasters.enter_context(rioxarray.open_rasterio(
+                    source, chunks={"x": chunk_size, "y": chunk_size}, masked=is_dts,
+                ))
+                if is_dts:
+                    da = da.where(np.isfinite(da) & (da >= 0))
+                else:
+                    if da.rio.nodata is not None:
+                        da = da.where(da != da.rio.nodata)
+                    da = da.where(da != 0.0)
+
+                # Use integer grid indices to match pixels exactly across source rasters.
+                first_col = round(source.transform.c / target_res)
+                first_row = round(-source.transform.f / target_res)
+                da = da.assign_coords(
+                    x=first_col + np.arange(source.width),
+                    y=first_row + np.arange(source.height),
+                )
                 das.append(da)
-                
-            all_xs = np.concatenate([da.x.values for da in das])
-            all_ys = np.concatenate([da.y.values for da in das])
-            min_x, max_x = all_xs.min(), all_xs.max()
-            min_y, max_y = all_ys.min(), all_ys.max()
-            
-            res_x = abs(das[0].x.values[1] - das[0].x.values[0])
-            res_y = abs(das[0].y.values[1] - das[0].y.values[0])
-            req_width = int((max_x - min_x) / res_x)
-            req_height = int((max_y - min_y) / res_y)
+
+            first_col = min(da.x.values[0] for da in das)
+            last_col = max(da.x.values[-1] for da in das)
+            first_row = min(da.y.values[0] for da in das)
+            last_row = max(da.y.values[-1] for da in das)
+            req_width = int(last_col - first_col + 1)
+            req_height = int(last_row - first_row + 1)
             total_pixels = req_width * req_height
-            
+
             if total_pixels > 2_500_000_000:
                 return False, f"Grid is too large: {req_width}x{req_height} ({total_pixels} pixels)."
-                
+
             aligned_das = xr.align(*das, join="outer")
             stacked = xr.concat(aligned_das, dim="dataset")
             combined = stacked.mean(dim="dataset", skipna=True)
-            combined = combined.where(combined < 0, np.nan)
+            if not is_dts:
+                combined = combined.where(combined < 0, np.nan)
             
-            base_da = das[0]
-            combined.rio.write_crs(base_da.rio.crs, inplace=True)
-            combined.rio.set_spatial_dims(x_dim="x", y_dim="y", inplace=True)
+            # Include grid cells between disjoint footprints and convert indices to pixel centers.
+            combined = combined.reindex(
+                x=np.arange(first_col, last_col + 1),
+                y=np.arange(first_row, last_row + 1),
+            )
+            combined = combined.assign_coords(
+                x=(combined.x + 0.5) * target_res,
+                y=-(combined.y + 0.5) * target_res,
+            )
+            combined.rio.write_crs(target_crs, inplace=True)
+            combined.rio.write_transform(
+                from_origin(first_col * target_res, -first_row * target_res, target_res, target_res),
+                inplace=True,
+            )
             combined.rio.write_nodata(np.nan, inplace=True)
-            
-            if "band" not in combined.dims:
-                combined = combined.expand_dims(dim="band")
-                
-            tmp_dst_path = str(output_path)
-            if is_aws or expected_path.protocol == "s3":
-                tmp_dst_path = str(Path(task_tmp_dir) / "combined_tmp.tif")
-                
+
+            tmp_dst_path = str(Path(task_tmp_dir) / "combined_tmp.tif") if publish_to_s3 else output_path
             with dask.config.set(scheduler='single-threaded'):
-                combined.rio.to_raster(tmp_dst_path, lock=False, compress='LZW')
-                
-            if is_aws or expected_path.protocol == "s3":
-                fs = s3fs.S3FileSystem()
-                fs.put(tmp_dst_path, str(output_path))
-            else:
-                if tmp_dst_path != str(output_path):
-                    shutil.copyfile(tmp_dst_path, str(output_path))
-                    
-            if tmp_dst_path != str(output_path) and Path(tmp_dst_path).exists():
-                try:
-                    os.remove(tmp_dst_path)
-                except Exception:
-                    pass
-                    
+                combined.rio.to_raster(tmp_dst_path, lock=False, compress="LZW", recalc_transform=False)
+
+            if publish_to_s3:
+                s3fs.S3FileSystem().put(tmp_dst_path, output_path)
+
             return True, f"Combined {file_count} datasets and saved to {output_path}"
             
     except Exception as e:
@@ -289,10 +366,15 @@ class LidarGapFillEngine(Engine):
         combined_lidar_dir = get_config_item('TERRAIN', 'COMBINED_LIDAR_DIR')
         self.combined_lidar_dir = UPath(f"{s3_dir_base}/{combined_lidar_dir}") if self.is_aws else UPath(self.outputs_dir / combined_lidar_dir)
 
+        self.filled_dts_dir = self.filled_out_dir / "DTS"
+        self.combined_dts_dir = self.combined_lidar_dir / "DTS"
+
         if not self.is_aws:
             self.tiled_lidar_dir.mkdir(parents=True, exist_ok=True)
             self.filled_out_dir.mkdir(parents=True, exist_ok=True)
             self.combined_lidar_dir.mkdir(parents=True, exist_ok=True)
+            self.filled_dts_dir.mkdir(parents=True, exist_ok=True)
+            self.combined_dts_dir.mkdir(parents=True, exist_ok=True)
 
     def _execute_gap_fill(self, max_iters: int, chunk_size: int) -> None:
         """Glob inputs and distribute gap fill tasks via Dask."""
@@ -310,15 +392,20 @@ class LidarGapFillEngine(Engine):
         
         params_list = []
         for f in files_to_process:
-            out_name = f.stem + "_filled.tif"
-            output_path = self.filled_out_dir / out_name
+            is_dts = f.stem.upper().endswith("_DTS")
+            output_dir = self.filled_dts_dir if is_dts else self.filled_out_dir
+            output_path = output_dir / f"{f.stem}_filled.tif"
             params_list.append([
                 str(f),
                 str(output_path),
                 max_iters,
                 chunk_size,
                 str(self.local_tmp_dir),
-                self.is_aws
+                self.is_aws,
+                self.overwrite,
+                is_dts,
+                self.target_crs,
+                self.target_res,
             ])
 
         # Execute map cleanly outside the object logic
@@ -341,42 +428,51 @@ class LidarGapFillEngine(Engine):
         for ext in ["*.tif", "*.tiff"]:
             input_paths.extend(list(self.filled_out_dir.rglob(ext)))
             
-        if not input_paths:
-            self.write_message("[SKIP] No datasets found to combine.", OUTPUTS)
-            return
-
-        # Group files by Year AND Tile Name
+        # Keep each raster type in its own year/tile group.
         files_by_group = {}
         for p in input_paths:
+            is_dts = p.stem.upper().endswith("_DTS_FILLED")
+            if is_dts != (p.parent == self.filled_dts_dir):
+                # Older runs may have written DTS with depth masks in the shared directory.
+                continue
+
             year_match = re.search(r'(19\d{2}|20\d{2})', p.name)
             year = year_match.group(1) if year_match else "unknown_year"
             
             tile_match = re.search(r'(?<![a-zA-Z0-9])(B[A-Z0-9]{4,15})(?![a-zA-Z0-9])', p.name.upper())
             tile = tile_match.group(1) if tile_match else "unknown_tile"
             
-            group_key = (year, tile)
-            if group_key not in files_by_group:
-                files_by_group[group_key] = []
-            files_by_group[group_key].append(str(p))
+            group_key = (year, tile, is_dts)
+            files_by_group.setdefault(group_key, []).append(str(p))
 
-        self.write_message(f"Found {len(input_paths)} datasets across {len(files_by_group)} unique Year+Tile combinations.", OUTPUTS)
+        if not files_by_group:
+            self.write_message("[SKIP] No datasets found to combine.", OUTPUTS)
+            return
+
+        dataset_count = sum(len(group) for group in files_by_group.values())
+        self.write_message(f"Found {dataset_count} datasets across {len(files_by_group)} year/tile/raster type groups.", OUTPUTS)
         
         params_list = []
-        for (year, tile), group_files in files_by_group.items():
+        for (year, tile, is_dts), group_files in files_by_group.items():
             file_count = len(group_files)
             if file_count == 1:
                 year_out_filename = f"combined1_{Path(group_files[0]).name}"
             else:
-                base_name = "combined_lidar.tif".replace("combined_", "", 1)
-                year_out_filename = f"combined{file_count}_{year}_{tile}_{base_name}"
-                
-            output_path = self.combined_lidar_dir / year_out_filename
+                product_name = "DTS" if is_dts else "lidar"
+                year_out_filename = f"combined{file_count}_{year}_{tile}_{product_name}.tif"
+
+            output_dir = self.combined_dts_dir if is_dts else self.combined_lidar_dir
+            output_path = output_dir / year_out_filename
             params_list.append([
                 group_files,
                 str(output_path),
                 chunk_size,
                 str(self.local_tmp_dir),
-                self.is_aws
+                self.is_aws,
+                self.overwrite,
+                is_dts,
+                self.target_crs,
+                self.target_res,
             ])
 
         # Execute map cleanly outside the object logic
@@ -396,7 +492,7 @@ class LidarGapFillEngine(Engine):
         env = self.param_lookup.get('env', 'local')
         
         try:
-            self.setup_dask(env, n_workers=3, threads_per_worker=1, memory_limit="10GB") 
+            self.setup_dask(env, n_workers=10, threads_per_worker=1, memory_limit="10GB") 
             
             for eco_region in self.param_lookup['eco_regions'].value:
                 self._resolve_paths(eco_region)

@@ -3,7 +3,6 @@ import sys
 import json
 import os
 import time
-import datetime
 import requests
 import boto3
 import geopandas as gpd
@@ -13,6 +12,10 @@ import shutil
 import logging
 import string
 import re
+import psutil
+import pstats
+import cProfile
+import functools
 
 from datetime import datetime, date
 from osgeo import osr, gdal
@@ -31,16 +34,60 @@ INPUTS = pathlib.Path(__file__).parents[3] / 'inputs'
 OUTPUTS = pathlib.Path(__file__).parents[3] / 'outputs'
 
 
+def cprofile_override_decorator(*, stat_sort_type: str = "cumulative", print_lines: int = 10):
+    """Factory that builds a cProfile decorator with custom sort and line count."""
+
+    def cprofile_decorator(engine_runner):
+        """Main decorator to wrap a runner function"""
+
+        @functools.wraps(engine_runner)
+        def profiled_runner(*args, **kwargs):
+            """Function to setup and teardown cProfile around an engine run method"""
+
+            # Pop optional per-call overrides before passing remaining kwargs to .run()
+            enabled = kwargs.pop("cprofile_enabled", True)
+            sort_by = kwargs.pop("cprofile_sort_by", stat_sort_type)
+            lines = kwargs.pop("cprofile_lines", print_lines)
+
+            # Default filter to the active Engine subclass module and base Engine.py
+            engine_self = args[0] if args else None
+            default_filter = rf"({engine_self.__class__.__name__}|Engine)\.py" if engine_self else None
+            file_filter = kwargs.pop("cprofile_filter", default_filter)
+
+            if not enabled:
+                return engine_runner(*args, **kwargs)
+
+            profiler = cProfile.Profile()
+            profiler.enable()
+            try:
+                return engine_runner(*args, **kwargs)
+            finally:
+                profiler.disable()
+                stats = pstats.Stats(profiler).strip_dirs().sort_stats(sort_by)
+                if file_filter:
+                    stats.print_stats(file_filter, lines)
+                else:
+                    stats.print_stats(lines)
+
+        return profiled_runner
+    return cprofile_decorator
+
+
 class Engine:
     """Base class for all Engines"""
+
+    cprofile_enabled: bool = True  # Setting False will disable cProfile usage
+    cprofile_sort_by: str = "cumulative"
+    cprofile_lines: int = 10
 
     def __init__(self):
         self.approved_size = 200000000  # 2015 USACE polygon was 107,987,252 sq. meters
         self.cluster = None
         self.client = None
+        self.overwrite = True
         self.target_crs = 'EPSG:32617'
         self.target_res = 8
-        self.nodata_val = -9999.0
+        self.nodata_value = -9999
         self.year_ranges = [
             # (1998, 2001),
             (2004, 2006),
@@ -65,6 +112,22 @@ class Engine:
     #     self.logged = False
 
         self.start_time = time.time()
+
+    def __init_subclass__(cls, **kwargs):
+        """
+        Built-in method to call a function for every subclass with a run method.
+        Abstracts out calling of a decorator for every runner that inherits from Engine.
+        'cls' notes that this is called for every subclass, not the Engine.
+
+        """
+
+        super().__init_subclass__(**kwargs)
+        if cls.cprofile_enabled and "run" in cls.__dict__:
+            cprofile_decorator = cprofile_override_decorator(
+                stat_sort_type=cls.cprofile_sort_by,
+                print_lines=cls.cprofile_lines,
+            )
+            cls.run = cprofile_decorator(cls.run)
 
     def approved_dataset(self, feature_json: dict[dict]) -> bool:
         """Only allow certain provider types"""
@@ -103,15 +166,19 @@ class Engine:
             try:
                 # Force pending tasks to cancel rather than hanging cluster shutdown
                 self.client.cancel(self.client.futures, force=True)
-                self.client.close(timeout=10)
+                self.client.close(timeout=30)
             except Exception as e:
                 print(f"- Warning during client close: {e}", flush=True)
+            finally:
+                self.client = None
 
         if self.cluster:
             try:
-                self.cluster.close(timeout=10)
+                self.cluster.close(timeout=30)
             except Exception as e:
                 print(f"- Warning during cluster close: {e}", flush=True)
+            finally:
+                self.cluster = None
     
     def get_available_datasets(self, geometry_coords: str, digital_coast_folder: str) -> None:
         """Query NOWCoast REST API for available datasets"""
@@ -184,7 +251,6 @@ class Engine:
             
             ram_info = "Unknown"
             try:
-                import psutil
                 vm = psutil.virtual_memory()
                 ram_info = f"Free: {vm.available / (1024**3):.1f}GB / {vm.total / (1024**3):.1f}GB (Used: {vm.percent}%)"
             except ImportError:
@@ -300,8 +366,21 @@ class Engine:
     def setup_dask(self, env, processes=True, n_workers=4, threads_per_worker=2, memory_limit="8GB") -> None:
         """Create Dask objects outside of init"""
 
-        print(f"- Dask parameters: env={env}, processes={processes}, n_workers={n_workers}, threads_per_worker={threads_per_worker}, memory_limit={memory_limit}")
-        
+        if env == "local":
+            # Reserve ~25% of RAM (min 6 GB) for Windows/ArcGIS/OS overhead
+            total_ram_gb = psutil.virtual_memory().total / (1024**3)
+            safe_budget_gb = max(4, int(total_ram_gb * 0.75))  # ~24 GB on a 32 GB laptop
+
+            n_workers = min(n_workers, 2)
+            per_worker_gb = max(2, safe_budget_gb // n_workers)
+            memory_limit = f"{per_worker_gb}GB"
+
+        print(
+            f"- Dask parameters: env={env}, processes={processes}, "
+            f"n_workers={n_workers}, threads_per_worker={threads_per_worker}, "
+            f"memory_limit={memory_limit}"
+        )
+
         if env == 'aws':
             # Dynamically find cert and key
             tls_dir = pathlib.Path("/etc/dask/tls")
@@ -313,6 +392,20 @@ class Engine:
                 # "distributed.scheduler.dashboard.tls.key": str(keys[0]),
             })
             self.set_proj_path()
+
+        # Ensure spawned Windows worker processes inherit timeout settings
+        os.environ["DASK_DISTRIBUTED__SCHEDULER__WORKER_TTL"] = "30m"
+        os.environ["DASK_DISTRIBUTED__COMM__TIMEOUTS__CONNECT"] = "60s"
+        os.environ["DASK_DISTRIBUTED__COMM__TIMEOUTS__TCP"] = "60s"
+
+        # Dask settings for all ENVs
+        dask.config.set({
+            "distributed.scheduler.allowed-failures": 10,
+            "distributed.scheduler.worker-ttl": "30m",
+            "distributed.comm.timeouts.connect": "60s",
+            "distributed.comm.timeouts.tcp": "60s",
+        })
+        
         self.cluster = LocalCluster(processes=processes, n_workers=n_workers, threads_per_worker=threads_per_worker, memory_limit=memory_limit) # new port for SSL
         self.client = Client(self.cluster)
         # print(self.client.dashboard_link)
@@ -354,17 +447,17 @@ class Engine:
         if extra_info:
             manifest.update(extra_info)
         
-        manfest_path = subfolder / f"_manifest_{self.__class__.__name__}.json"
-        print(f'- Writing run manifest: {manfest_path}')
+        manifest_path = subfolder / f"_manifest_{self.__class__.__name__}.json"
+        print(f'- Writing run manifest: {manifest_path}')
         if self.param_lookup['env'] == 'aws':
             s3 = boto3.client('s3')
             s3.put_object(
                 Bucket=get_config_item('SHARED', 'OUTPUT_BUCKET'),
-                Key=str(manfest_path),
+                Key=str(manifest_path),
                 Body=json.dumps(manifest, indent=4)
             )
         else:
-            manifest_path = OUTPUTS / manfest_path
+            manifest_path = OUTPUTS / manifest_path
             manifest_path.parent.mkdir(parents=True, exist_ok=True)
             with open(manifest_path, 'w') as manifest_writer:
                 manifest_writer.write(json.dumps(manifest, indent=4))
