@@ -128,12 +128,14 @@ class RasterVRTEngine(Engine):
         data_type: str,
         file_type: str = "",
         s3_output_path: str = "",
-    ) -> None:
+    ) -> list[str]:
         """Create Master VRT files with companion overview pyramids locally or in S3."""
 
         _set_gdal_s3_options()
         s3_client = boto3.client('s3')
         bucket_name = get_config_item('SHARED', 'OUTPUT_BUCKET')
+        created_vrts = []
+
         for bin_key, info in output_geotiffs.items():
             tifs = [str(t) for t in info['tiles']]
             if not tifs:
@@ -149,9 +151,9 @@ class RasterVRTEngine(Engine):
                 nodata = -9999.0
 
             if data_type == 'BlueTopo':
-                # Build native UTM VRT strictly within matched CRS group (No projection difference allowed)
                 vrt_options = gdal.BuildVRTOptions(
-                    resampleAlg='bilinear',
+                    resampleAlg='near',
+                    resolution='highest',
                     allowProjectionDifference=False,
                     srcNodata=nodata,
                     VRTNodata=nodata
@@ -165,24 +167,38 @@ class RasterVRTEngine(Engine):
                 )
             else:
                 vrt_options = gdal.BuildVRTOptions(
-                    resampleAlg='bilinear',
+                    resampleAlg='near',
                     allowProjectionDifference=True,
                     srcNodata=nodata,
                     VRTNodata=nodata
                 )
 
             vrt_ds = gdal.BuildVRT(str(vrt_filename), tifs, options=vrt_options)
-            # Add statistics for AGS viewing support
             if vrt_ds is not None:
-                vrt_ds.GetRasterBand(1).ComputeStatistics(True)
+                try:
+                    # DistanceToShore rasters are masked to water-only and can be sparse;
+                    # compute exact stats directly
+                    approx_ok = (data_type != 'DistanceToShore')
+                    vrt_ds.GetRasterBand(1).ComputeStatistics(approx_ok)
+                except RuntimeError:
+                    try:
+                        vrt_ds.GetRasterBand(1).ComputeStatistics(False)
+                    except RuntimeError as e:
+                        print(f" - Warning: Skipping statistics for {vrt_filename.name} ({e})")
                 vrt_ds.FlushCache()
                 vrt_ds = None
+
             if self.param_lookup['env'] == 'aws' and vrt_filename.exists():
                 s3_key = f'{s3_output_path}/{vrt_filename.name}'
                 print(f' - Uploading Master VRT: s3://{bucket_name}/{s3_key}')
                 s3_client.upload_file(str(vrt_filename), bucket_name, s3_key)
+                created_vrts.append(f's3://{bucket_name}/{s3_key}')
+            elif vrt_filename.exists():
+                created_vrts.append(str(vrt_filename))
 
             print(f'- Finished Master VRT: {vrt_filename.name}')
+
+        return created_vrts
 
     def get_local_bluetopo_geotiffs(self, geotiffs: list[pathlib.Path]) -> dict:
         """Groups BlueTopo tiles strictly by their native EPSG UTM CRS code."""
@@ -392,6 +408,7 @@ class RasterVRTEngine(Engine):
             raise ValueError(f"file_type is required when data_type is '{data_type}'")
 
         base_folder_type = 'DigitalCoast' if data_type == 'DistanceToShore' else data_type
+        created_vrts = []
 
         if self.param_lookup['env'] == 'aws':
             _set_gdal_s3_options()
@@ -428,12 +445,14 @@ class RasterVRTEngine(Engine):
                 if geotiffs:
                     output_geotiffs = self.get_s3_bluetopo_geotiffs(geotiffs)
                     with tempfile.TemporaryDirectory(dir=local_tmp_path) as td:
-                        self.build_output_vrts(
-                            pathlib.Path(td),
-                            output_geotiffs,
-                            data_type,
-                            file_type=file_type,
-                            s3_output_path=s3_output_path,
+                        created_vrts.extend(
+                            self.build_output_vrts(
+                                pathlib.Path(td),
+                                output_geotiffs,
+                                data_type,
+                                file_type=file_type,
+                                s3_output_path=s3_output_path,
+                            )
                         )
             else:
                 providers_to_process = [(folder, base_folder_type, s3_output_path) for folder in s3_files.glob(f"{base_s3}/*")]
@@ -467,12 +486,14 @@ class RasterVRTEngine(Engine):
                     output_geotiffs = self.get_s3_digitalcoast_geotiffs(geotiffs)
 
                     with tempfile.TemporaryDirectory(dir=local_tmp_path) as td:
-                        self.build_output_vrts(
-                            pathlib.Path(td),
-                            output_geotiffs,
-                            vrt_data_type,
-                            file_type=file_type,
-                            s3_output_path=current_out_path,
+                        created_vrts.extend(
+                            self.build_output_vrts(
+                                pathlib.Path(td),
+                                output_geotiffs,
+                                vrt_data_type,
+                                file_type=file_type,
+                                s3_output_path=current_out_path,
+                            )
                         )
 
             shutil.rmtree(local_tmp_path, ignore_errors=True)
@@ -501,7 +522,9 @@ class RasterVRTEngine(Engine):
 
                 if geotiffs:
                     output_geotiffs = self.get_local_bluetopo_geotiffs(geotiffs)
-                    self.build_output_vrts(outputs, output_geotiffs, data_type, file_type=file_type)
+                    created_vrts.extend(
+                        self.build_output_vrts(outputs, output_geotiffs, data_type, file_type=file_type)
+                    )
             else:
                 provider_folders = [f for f in outputs.glob('*') if f.is_dir() and 'unused_providers' not in f.name]
                 for provider_path in provider_folders:
@@ -524,4 +547,37 @@ class RasterVRTEngine(Engine):
                     if not geotiffs:
                         continue
                     output_geotiffs = self.get_local_digitalcoast_geotiffs(geotiffs)
-                    self.build_output_vrts(outputs, output_geotiffs, data_type, file_type=file_type)
+                    created_vrts.extend(
+                        self.build_output_vrts(outputs, output_geotiffs, data_type, file_type=file_type)
+                    )
+
+        if output_prefix == 'low_res':
+            current_res = self.param_lookup.get('res') or self.param_lookup.get('resolution', '')
+            beginning_prefix = f'{output_prefix}/{current_res}m' if current_res else output_prefix
+        elif output_prefix:
+            beginning_prefix = output_prefix
+        else:
+            beginning_prefix = ''
+
+        manifest_folder_type = 'BlueTopo' if data_type in ('BlueTopo', 'DistanceToShore') else 'DigitalCoast'
+        manifest_subfolder = get_config_item(manifest_folder_type.upper(), 'SUBFOLDER')
+        base_root = pathlib.Path() if self.param_lookup['env'] == 'aws' else pathlib.Path(output_folder)
+
+        manifest_path = (
+            base_root
+            / beginning_prefix
+            / ecoregion
+            / manifest_subfolder
+            / manifest_folder_type
+        )
+
+        self.write_run_manifest(
+            manifest_path,
+            {
+                'data_type': data_type,
+                'file_type': file_type or 'distance_to_shore',
+                'vrts_created': len(created_vrts),
+                'vrt_files': created_vrts,
+            },
+            file_type=file_type
+        )

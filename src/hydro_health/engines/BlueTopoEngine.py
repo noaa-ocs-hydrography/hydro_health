@@ -42,7 +42,7 @@ def _process_tile(param_inputs: list) -> str:
 
     with ctx as temp_dir:
         temp_path = pathlib.Path(temp_dir) if temp_dir else None
-        
+
         tiff_file_path = engine.download_nbs_tile(
             tile_id, ecoregion_id, output_prefix, target_res, temp_folder=temp_path
         )
@@ -62,9 +62,6 @@ def _process_tile(param_inputs: list) -> str:
         engine.multiband_to_singleband(mb_tiff_file, band=2)
         if mb_tiff_file.exists():
             mb_tiff_file.unlink()
-
-        # engine.set_ground_to_nodata(tiff_file_path)  # Need positive values for DistanceToShoreEngine
-        engine.finalize_cog(tiff_file_path)
 
         if param_lookup['env'] == 'aws':
             print(f"[{tile_id}] Uploading output rasters to S3...")
@@ -102,11 +99,11 @@ class BlueTopoEngine(Engine):
         return s3.Bucket(bucket_name)
 
     def download_nbs_tile(
-        self, 
-        tile_id: str, 
-        ecoregion_id: str, 
-        output_prefix: str | bool, 
-        target_res: int, 
+        self,
+        tile_id: str,
+        ecoregion_id: str,
+        output_prefix: str | bool,
+        target_res: int,
         temp_folder: pathlib.Path | None = None
     ) -> pathlib.Path | None:
         """
@@ -156,31 +153,28 @@ class BlueTopoEngine(Engine):
 
     def resample_and_reproject(self, tiff_file_path: pathlib.Path, target_res: int) -> None:
         """
-        Resamples a 3-band BlueTopo tile to target_res while preserving its local UTM projection.
-        Uses Bilinear for Elevation (B1) & Uncertainty (B2), and NearestNeighbour for the Contributor metadata (B3).
-        Intermediate files are placed in an isolated temporary directory.
+        Resamples and grid-aligns a 3-band BlueTopo tile to target_res while standardizing
+        NoData to -9999.0 across all bands.
+        Uses Average downsampling (or Bilinear when upsampling; NearestNeighbor when already at target_res)
+        for Elevation (B1) & Uncertainty (B2), and NearestNeighbor for Contributor metadata (B3).
         """
-        
+
         ds = gdal.Open(str(tiff_file_path))
-        if ds is None: return
-        
-        gt = ds.GetGeoTransform()
-        x_res = abs(gt[1])
-        ds = None # EXPLICIT CLEANUP (No locked GDAL pointers!)
-        
-        # If the tile is already at the correct resolution, skip resampling
-        if abs(x_res - target_res) < 0.1:
-            print(f"[{tiff_file_path.name}] Tile is already at target resolution {target_res}m. Skipping resampling.")
+        if ds is None:
             return
 
-        print(f"[{tiff_file_path.name}] Resampling base tile to {target_res}m...")
-        
+        gt = ds.GetGeoTransform()
+        x_res = abs(gt[1])
+        ds = None  # Explicit cleanup
+
+        print(f"[{tiff_file_path.name}] Aligning & resampling tile ({x_res}m -> {target_res}m, NoData=-9999.0)...")
+
         # Keep original XML safe using tile-unique filename to prevent Dask collisions
         xml_path = tiff_file_path.parent / f"{tiff_file_path.name}.aux.xml"
         safe_xml = tiff_file_path.parent / f"safe_{tiff_file_path.stem}.xml"
         if xml_path.exists():
             shutil.copy(xml_path, safe_xml)
-            
+
         # Place all intermediate files inside an isolated temp directory on NVMe/scratch storage
         scratch_base = self.scratch_dir if self.param_lookup['env'] == 'aws' else tiff_file_path.parent
         with tempfile.TemporaryDirectory(dir=scratch_base) as warp_tmpdir:
@@ -190,7 +184,7 @@ class BlueTopoEngine(Engine):
             temp_b12_warp = tmp_path / f"b12_warp_{tiff_file_path.name}"
             temp_b3_warp = tmp_path / f"b3_warp_{tiff_file_path.name}"
             final_warp = tmp_path / f"warp_{tiff_file_path.name}"
-            
+
             creation_opts = [
                 "COMPRESS=DEFLATE",
                 "BIGTIFF=IF_NEEDED",
@@ -204,41 +198,58 @@ class BlueTopoEngine(Engine):
             ds1 = None
             ds2 = gdal.Translate(str(temp_b3_src), str(tiff_file_path), bandList=[3], creationOptions=creation_opts)
             ds2 = None
-            
-            # Resample Bands 1 & 2 (Bilinear)
+
+            # Use Average when downsampling to prevent edge pixel erosion to NoData;
+            # Bilinear when upsampling; NearestNeighbor when already at target_res (snaps grid & converts NaN -> -9999.0)
+            if x_res < target_res - 0.1:
+                b12_alg = gdal.GRA_Average
+            elif x_res > target_res + 0.1:
+                b12_alg = gdal.GRA_Bilinear
+            else:
+                b12_alg = gdal.GRA_NearestNeighbour
+
+            # Warp Bands 1 & 2: snap to global target_res grid and standardize NoData to -9999.0
             ds3 = gdal.Warp(str(temp_b12_warp), str(temp_b12_src), options=gdal.WarpOptions(
-                format="GTiff", xRes=target_res, yRes=target_res,
-                resampleAlg=gdal.GRA_Bilinear, targetAlignedPixels=True,
+                format="GTiff",
+                xRes=target_res,
+                yRes=target_res,
+                resampleAlg=b12_alg,
+                targetAlignedPixels=True,
+                dstNodata=-9999.0,
                 creationOptions=creation_opts
             ))
             ds3 = None
-            
-            # Resample Band 3 (Nearest Neighbor)
+
+            # Warp Band 3 (Contributor): snap to identical global grid
             ds4 = gdal.Warp(str(temp_b3_warp), str(temp_b3_src), options=gdal.WarpOptions(
-                format="GTiff", xRes=target_res, yRes=target_res,
-                resampleAlg=gdal.GRA_NearestNeighbour, targetAlignedPixels=True,
+                format="GTiff",
+                xRes=target_res,
+                yRes=target_res,
+                resampleAlg=gdal.GRA_NearestNeighbour,
+                targetAlignedPixels=True,
+                dstNodata=-9999,
                 creationOptions=creation_opts
             ))
             ds4 = None
-            
+
             # Zero-RAM Streamed Merge using GDAL VRT
             if temp_b12_warp.exists() and temp_b3_warp.exists():
                 vrt_path = tmp_path / f"stacked_{tiff_file_path.name}.vrt"
-                
+
                 gdal.BuildVRT(str(vrt_path), [str(temp_b12_warp), str(temp_b3_warp)], options=gdal.BuildVRTOptions(separate=True))
-                
+
                 gdal.Translate(
-                    str(final_warp), 
-                    str(vrt_path), 
-                    bandList=[1, 2, 3], 
+                    str(final_warp),
+                    str(vrt_path),
+                    bandList=[1, 2, 3],
                     creationOptions=creation_opts
                 )
-                
+
                 # Replace original tile with final warped file safely
                 if tiff_file_path.exists():
                     tiff_file_path.unlink()
                 shutil.move(str(final_warp), str(tiff_file_path))
-                
+
                 # Restore the RAT XML to the final warped file (Cross-platform overwrite fix)
                 if safe_xml.exists():
                     target_xml = tiff_file_path.parent / f"{tiff_file_path.name}.aux.xml"
@@ -309,12 +320,12 @@ class BlueTopoEngine(Engine):
         output_path = tiff_file_path.parents[0] / f"{tiff_file_path.stem}_ISS_all{'_110' if increased_scale else ''}.tiff"
         with rasterio.open(
             output_path, "w", driver="GTiff", count=1, width=width, height=height,
-            dtype=rasterio.float32, compress="lzw", tiled=True, blockxsize=512, blockysize=512,
+            dtype=rasterio.float32, compress="deflate", tiled=True, blockxsize=512, blockysize=512,
             crs=native_crs, transform=transform, nodata=nodata
         ) as dst:
             dst.write(reclassified_band, 1)
-            dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.average)
-            dst.update_tags(ns='rio_overview', resampling='average')
+            dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.nearest)
+            dst.update_tags(ns='rio_overview', resampling='nearest')
 
     def create_catzoc_latest(self, tiff_file_path: pathlib.Path, increased_scale: bool = False) -> None:
         """Generate an Initial Survey Score (ISS) raster using the most recent survey date."""
@@ -365,12 +376,12 @@ class BlueTopoEngine(Engine):
         output_path = tiff_file_path.parents[0] / f'{tiff_file_path.stem}_ISS_latest.tiff'
         with rasterio.open(
             output_path, "w", driver="GTiff", count=1, width=width, height=height,
-            dtype=rasterio.float32, compress="lzw", tiled=True, blockxsize=512, blockysize=512,
+            dtype=rasterio.float32, compress="deflate", tiled=True, blockxsize=512, blockysize=512,
             crs=native_crs, transform=transform, nodata=nodata
         ) as dst:
             dst.write(reclassified_band, 1)
-            dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.average)
-            dst.update_tags(ns='rio_overview', resampling='average')
+            dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.nearest)
+            dst.update_tags(ns='rio_overview', resampling='nearest')
 
     def create_survey_end_date_tiff(self, tiff_file_path: pathlib.Path) -> None:
         """Create survey end date tiffs from contributor band values in the XML file."""
@@ -420,16 +431,35 @@ class BlueTopoEngine(Engine):
         output_path = tiff_file_path.parents[0] / f'{tiff_file_path.stem}_survey_end_date.tiff'
         with rasterio.open(
             output_path, "w", driver="GTiff", count=1, width=width, height=height,
-            dtype=rasterio.float32, compress="lzw", crs=native_crs, transform=transform, nodata=nodata
+            dtype=rasterio.float32, compress="deflate", tiled=True, blockxsize=512, blockysize=512,
+            crs=native_crs, transform=transform, nodata=nodata
         ) as dst:
             dst.write(reclassified_band, 1)
+            dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.nearest)
+            dst.update_tags(ns='rio_overview', resampling='nearest')
 
     def create_slope(self, tiff_file_path: pathlib.Path) -> None:
-        """Generate a slope raster from the DEM."""
+        """Generate a slope COG raster from the DEM with edge computation enabled."""
 
         slope_name = str(tiff_file_path.stem) + '_slope.tiff'
         slope_file_path = tiff_file_path.parents[0] / slope_name
-        gdal.DEMProcessing(str(slope_file_path), str(tiff_file_path), 'slope')
+        temp_slope_path = tiff_file_path.parents[0] / f"temp_{slope_name}"
+
+        gdal.DEMProcessing(
+            str(temp_slope_path),
+            str(tiff_file_path),
+            'slope',
+            options=gdal.DEMProcessingOptions(
+                computeEdges=True,
+                creationOptions=["COMPRESS=DEFLATE", "TILED=YES", "BLOCKXSIZE=512", "BLOCKYSIZE=512"]
+            )
+        )
+
+        if temp_slope_path.exists():
+            self.finalize_cog(temp_slope_path)
+            if slope_file_path.exists():
+                slope_file_path.unlink()
+            temp_slope_path.rename(slope_file_path)
 
     def set_ground_to_nodata(self, tiff_file_path: pathlib.Path) -> None:
         """Set positive elevation values to nodata (-9999) using memory-safe windowed processing."""
@@ -443,7 +473,8 @@ class BlueTopoEngine(Engine):
 
     def finalize_cog(self, tiff_path: pathlib.Path) -> None:
         """Final pass guaranteeing Cloud-Optimized GeoTIFF (COG) layout and interior overviews."""
-        temp_cog = tiff_path.parent / f"temp_{tiff_path.name}"
+
+        temp_cog = tiff_path.parent / f"temp_cog_{tiff_path.name}"
 
         gdal.Translate(
             str(temp_cog),
@@ -453,7 +484,7 @@ class BlueTopoEngine(Engine):
                 "COMPRESS=DEFLATE",
                 "PREDICTOR=3",
                 "BLOCKSIZE=512",
-                "OVERVIEW_RESAMPLING=BILINEAR"
+                "OVERVIEW_RESAMPLING=NEAREST"
             ]
         )
 
@@ -462,15 +493,14 @@ class BlueTopoEngine(Engine):
             temp_cog.rename(tiff_path)
 
     def rename_multiband(self, tiff_file_path: pathlib.Path) -> pathlib.Path:
-        """Update file name for singleband conversion"""
+        """Update file name for singleband conversion."""
 
         new_name = str(tiff_file_path).replace('.tiff', '_mb.tiff')
-        mb_tiff_file = tiff_file_path.replace(pathlib.Path(new_name))
-        mb_tiff_file = pathlib.Path(new_name)
-        return mb_tiff_file
+        tiff_file_path.replace(pathlib.Path(new_name))
+        return pathlib.Path(new_name)
 
     def multiband_to_singleband(self, tiff_file_path: pathlib.Path, band: int) -> None:
-        """Split a multiband BlueTopo raster into individual singleband rasters."""
+        """Split a multiband BlueTopo raster into individual singleband COGs."""
 
         band_name_lookup = {1: '', 2: '_unc'}
         output_name = str(tiff_file_path.name).replace('_mb', band_name_lookup[band])
@@ -480,7 +510,13 @@ class BlueTopoEngine(Engine):
             str(singleband_tile_name),
             str(tiff_file_path),
             bandList=[band],
-            creationOptions=["COMPRESS=DEFLATE"]
+            format="COG",
+            creationOptions=[
+                "COMPRESS=DEFLATE",
+                "PREDICTOR=3",
+                "BLOCKSIZE=512",
+                "OVERVIEW_RESAMPLING=NEAREST"
+            ]
         )
 
     def upload_current_tiles_to_s3(self, tile_folder: pathlib.Path, temp_folder: pathlib.Path) -> None:
