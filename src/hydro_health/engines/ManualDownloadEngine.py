@@ -13,8 +13,8 @@ sys.path.append(str(HH_MODEL))
 
 from hydro_health.engines.DigitalCoastEngine import _reproject_raster_gdal, _trim_memory
 from hydro_health.engines.GridDigitalCoastEngine import GridDigitalCoastEngine
-from hydro_health.engines.MetadataS3Engine import MetadataS3Engine
-from hydro_health.engines.RasterMaskS3Engine import RasterMaskS3Engine
+from hydro_health.engines.MetadataEngine import MetadataEngine
+from hydro_health.engines.RasterMaskEngine import RasterMaskEngine
 from hydro_health.engines.RasterVRTEngine import RasterVRTEngine
 from hydro_health.helpers.tools import Param, get_config_item
 
@@ -126,13 +126,13 @@ class ManualDownloadEngine:
     def process_masks(self, output_prefix) -> None:
         """Create masks with manual download additions"""
 
-        engine = RasterMaskS3Engine(self.param_lookup, pilot_mode=False)
+        engine = RasterMaskEngine(self.param_lookup, pilot_mode=False)
         engine.run(str(OUTPUTS), output_prefix, manual_downloads=True)
 
     def process_metadata(self) -> None:
         """Build metadata text file for manually downloaded DEMs"""
 
-        engine = MetadataS3Engine()
+        engine = MetadataEngine()
         digital_coast_path = (
             f"s3://{get_config_item('SHARED', 'OUTPUT_BUCKET')}/ER_3/"
             f"{get_config_item('DIGITALCOAST', 'SUBFOLDER')}/Digital_Coast_Manual_Downloads"
@@ -148,7 +148,7 @@ class ManualDownloadEngine:
         engine.close_dask()
 
     def rebuild_training_mask(self) -> None:
-        engine = RasterMaskS3Engine(self.param_lookup)
+        engine = RasterMaskEngine(self.param_lookup)
         result = engine.remerge_training_mask("ER_3", OUTPUTS)
         print(result)
 

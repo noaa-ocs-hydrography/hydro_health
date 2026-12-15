@@ -14,7 +14,6 @@ from hydro_health.engines.PredictionRastersEngine import PredictionRastersEngine
 from hydro_health.engines.SubgridTilingEngine import SubgridTilingEngine
 from hydro_health.engines.TrainingRastersEngine import TrainingRastersEngine
 from hydro_health.engines.RasterMaskEngine import RasterMaskEngine
-from hydro_health.engines.RasterMaskS3Engine import RasterMaskS3Engine
 from hydro_health.engines.SurgeTideForecastEngine import SurgeTideForecastEngine
 from hydro_health.engines.CreateTSMLayerEngine import CreateTSMLayerEngine
 from hydro_health.engines.CreateSedimentLayerEngine import CreateSedimentLayerEngine
@@ -47,12 +46,8 @@ def run_raster_mask_engine(param_lookup:dict[dict], output_prefix: str, pilot_mo
     """Create prediction and training masks for found ecoregions"""
 
     outputs = param_lookup['output_directory'].valueAsText
-    if param_lookup['env'] in ['local', 'remote']:
-        engine = RasterMaskEngine(param_lookup, pilot_mode)
-        engine.run(outputs, output_prefix)
-    else:
-        engine = RasterMaskS3Engine(param_lookup, pilot_mode)
-        engine.run(outputs, output_prefix, manual_downloads=True)
+    engine = RasterMaskEngine(param_lookup, pilot_mode)
+    engine.run(outputs, output_prefix, manual_downloads=True)
 
 
 def run_digital_coast_engine(tiles: gpd.GeoDataFrame, param_lookup: dict[dict], output_prefix: str|bool) -> None:

@@ -335,6 +335,10 @@ class RasterMaskEngine(Engine):
                     
                     mask_pq_path = er_dir / suffix
                     subgrid_gpkg_local = er_dir / get_config_item('MODEL', 'SUBGRIDS')
+                    if not subgrid_gpkg_local.exists():
+                        from hydro_health.engines.SubgriddingEngine import SubgriddingEngine
+                        engine = SubgriddingEngine()
+                        engine.run(ecoregion=ecoregion)
                     if mask_pq_path.exists():
                         self.create_subgrids(mask_pq_path, subgrid_gpkg_local, mask_type, outputs)
 
