@@ -302,9 +302,17 @@ class RasterMaskEngine(Engine):
             env_val = str(self.param_lookup.get('env', '')).lower() if isinstance(self.param_lookup, dict) else ''
             self.use_s3 = env_val in ('aws', 's3', 'cloud', 'prod')
 
-    def create_mask_vector_files(self, output_prefix: str, ecoregion: str, outputs: str = None, s3_files: s3fs.S3FileSystem = None, er_dir: Path = None) -> None:
+    def create_mask_vector_files(
+        self,
+        output_prefix: str,
+        ecoregion: str,
+        outputs: str = None,
+        s3_files: s3fs.S3FileSystem = None,
+        er_dir: Path = None,
+    ) -> dict:
         """Main factory function for creating additional mask vector datasets"""
 
+        mask_results = {'parquets': 0, 'subgrid_layers': 0}
         pilot_mode = getattr(self, 'pilot_mode', False)
 
         tasks = [
@@ -319,20 +327,24 @@ class RasterMaskEngine(Engine):
             subgrids_gpkg_subpath = get_config_item('MODEL', 'SUBGRIDS')
             for mask_type, suffix in tasks:
                 tif_path = UPath(f"s3://{bucket}/{ecoregion_path}/{mask_sub}/{mask_type}_mask_{ecoregion}.tif")
-                self.raster_mask_to_parquet(ecoregion_path, tif_path, mask_type, outputs)
-                
-                mask_path = UPath(f"s3://{bucket}/{ecoregion_path}/{mask_sub}/{suffix}")
-                subgrid_gpkg_prefix = UPath(f"s3://{bucket}/{ecoregion_path}/{subgrids_gpkg_subpath}")
-                self.create_subgrids(mask_path, subgrid_gpkg_prefix, mask_type, outputs, s3_files)
+                if tif_path.exists():
+                    self.raster_mask_to_parquet(ecoregion_path, tif_path, mask_type, outputs)
+                    mask_results['parquets'] += 1
+
+                    mask_path = UPath(f"s3://{bucket}/{ecoregion_path}/{mask_sub}/{suffix}")
+                    subgrid_gpkg_prefix = UPath(f"s3://{bucket}/{ecoregion_path}/{subgrids_gpkg_subpath}")
+                    self.create_subgrids(mask_path, subgrid_gpkg_prefix, mask_type, outputs, s3_files)
+                    mask_results['subgrid_layers'] += 1
         else:
             print(f'- Beginning vector file creation', flush=True)
             for mask_type, suffix in tasks:
                 print(f' - Beginning {mask_type} from {suffix}', flush=True)
                 tif_path = er_dir / get_config_item('MASK', 'SUBFOLDER') / f"{mask_type}_mask_{ecoregion}.tif"
-                
+
                 if tif_path.exists():
                     self.raster_mask_to_parquet(ecoregion, tif_path, mask_type, outputs, output_prefix=output_prefix)
-                    
+                    mask_results['parquets'] += 1
+
                     mask_pq_path = er_dir / suffix
                     subgrid_gpkg_local = er_dir / get_config_item('MODEL', 'SUBGRIDS')
                     if not subgrid_gpkg_local.exists():
@@ -341,6 +353,9 @@ class RasterMaskEngine(Engine):
                         engine.run(ecoregion=ecoregion)
                     if mask_pq_path.exists():
                         self.create_subgrids(mask_pq_path, subgrid_gpkg_local, mask_type, outputs)
+                        mask_results['subgrid_layers'] += 1
+
+        return mask_results
 
     def create_s3_prediction_mask(self, ecoregion: str, output_prefix: str, wkt_geom: str) -> None:
         """Build the base prediction mask (Value 1) for the ecoregion polygon."""
@@ -355,13 +370,13 @@ class RasterMaskEngine(Engine):
         target_srs = osr.SpatialReference()
         target_srs.ImportFromEPSG(32617)
         target_srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-        
+
         mem_ds = ogr.GetDriverByName('Memory').CreateDataSource(f'mem_{ecoregion}')
         mem_layer = mem_ds.CreateLayer('selected_ecoregion', srs=target_srs, geom_type=ogr.wkbPolygon)
         feat = ogr.Feature(mem_layer.GetLayerDefn())
         feat.SetGeometry(ogr.CreateGeometryFromWkt(wkt_geom))
         mem_layer.CreateFeature(feat)
-        
+
         xmin, xmax, ymin, ymax = mem_layer.GetExtent()
         pixel_size = 8
         cols = max(1, int((xmax - xmin) / pixel_size))
@@ -383,16 +398,16 @@ class RasterMaskEngine(Engine):
             out_ds.SetProjection(target_srs.ExportToWkt())
             out_ds.GetRasterBand(1).SetNoDataValue(0)
             gdal.RasterizeLayer(out_ds, [1], mem_layer, burn_values=[1])
-            
+
             out_ds.BuildOverviews("NONE", [])
             out_ds.BuildOverviews("NEAREST", [2, 4, 8, 16])
             out_ds = None 
-            
+
             boto3.client('s3').upload_file(tmp.name, bucket, s3_key)
 
     def create_subgrids(self, mask_gdf: Path | UPath, subgrid_gpkg_path: Path | UPath | str, process_type: str, outputs: str = None, s3_files: s3fs.S3FileSystem = None) -> None:
         """Create subgrids layer by intersecting grid tiles with the mask geometries."""
-        
+
         mask_gdf_path = str(mask_gdf)
         self.write_message(f"Preparing {process_type} sub-grids...", outputs)
         self.write_message(f" - Reading mask GeoDataFrame from: {mask_gdf_path}", outputs)
@@ -479,7 +494,7 @@ class RasterMaskEngine(Engine):
 
         scratch_dir = pathlib.Path.home() / f"gdal_scratch_{ecoregion}"
         scratch_dir.mkdir(exist_ok=True)
-        
+
         local_pred_path = scratch_dir / "base_pred.tif"
         local_raw_path = scratch_dir / "raw_training_merge.tif"
         final_compressed_path = scratch_dir / f"training_mask_{ecoregion}.tif"
@@ -520,7 +535,7 @@ class RasterMaskEngine(Engine):
             # Lower worker count if lingering issues
             with ProcessPoolExecutor(max_workers=6) as executor:
                 mask_files = list(executor.map(worker_func, vsi_vrt_paths))
-            
+
             valid_masks = [f for f in mask_files if f is not None]
 
             # Initialize training mask from prediction mask
@@ -529,7 +544,7 @@ class RasterMaskEngine(Engine):
                 str(local_pred_path), 
                 options=gdal.TranslateOptions(format="GTiff", creationOptions=["TILED=YES", "BIGTIFF=YES"])
             )
-            
+
             train_ds = gdal.Open(str(local_raw_path), gdal.GA_Update)
             train_band = train_ds.GetRasterBand(1)
             mask_dss = [gdal.Open(m) for m in valid_masks]
@@ -547,9 +562,9 @@ class RasterMaskEngine(Engine):
                     for mask_band in mask_bands:
                         mask_block = mask_band.ReadAsArray(x, y, win_x, win_y)
                         starting_mask |= (mask_block > 0).astype(np.uint8)
-                    
+
                     mask_indices = (prediction_chunk == 1) & (starting_mask > 0)
-                    
+
                     if np.any(mask_indices):
                         prediction_chunk[mask_indices] = 2
                         train_band.WriteArray(prediction_chunk, x, y)
@@ -605,9 +620,9 @@ class RasterMaskEngine(Engine):
         s3 = s3fs.S3FileSystem()
         bucket = get_config_item('SHARED', 'OUTPUT_BUCKET')
         dc_sub = get_config_item('DIGITALCOAST', 'SUBFOLDER')
-        
+
         approved_providers = [p.lower() for p in get_approved_providers(ecoregion)]
-        
+
         search_paths = [f"s3://{bucket}/{ecoregion}/{dc_sub}/DigitalCoast"]
         if manual_downloads: 
             search_paths.append(f"s3://{bucket}/{ecoregion}/{dc_sub}/Digital_Coast_Manual_Downloads")
@@ -638,10 +653,10 @@ class RasterMaskEngine(Engine):
             open_path = open_path.replace("s3://", "/vsis3/")
 
         geometries = []
-        
+
         with rasterio.open(open_path) as src:
             block_size = 4096
-            
+
             for y in range(0, src.height, block_size):
                 for x in range(0, src.width, block_size):
                     window = rasterio.windows.Window(
@@ -649,7 +664,7 @@ class RasterMaskEngine(Engine):
                         min(block_size, src.width - x), 
                         min(block_size, src.height - y)
                     )
-                    
+
                     mask_chunk = src.read(1, window=window, out_dtype='uint8')
 
                     if process_type == 'prediction':
@@ -671,15 +686,15 @@ class RasterMaskEngine(Engine):
                     chunk_geoms = []
                     for geom, _ in shapes_gen:
                         chunk_geoms.append(shape(geom))
-                        
+
                     if chunk_geoms:
                         merged_chunk = union_all(chunk_geoms)
                         geometries.append(merged_chunk)
-                        
+
             crs = src.crs
 
         self.write_message(f" -> Extracted {len(geometries)} unified geometries. Building GeoDataFrame...", outputs)
-        
+
         if geometries:
             gdf = gpd.GeoDataFrame({'geometry': geometries}, crs=crs)
         else:
@@ -687,7 +702,7 @@ class RasterMaskEngine(Engine):
 
         if hasattr(self, 'target_crs') and self.target_crs and not gdf.empty:
             gdf = gdf.to_crs(self.target_crs)   
-        
+
         if not gdf.empty:
             gdf['geometry'] = gdf.geometry.make_valid().buffer(0)
 
@@ -695,7 +710,7 @@ class RasterMaskEngine(Engine):
             parquet_path = get_config_item('MASK', 'PREDICTION_MASK_PQ', pilot_mode=pilot_mode)
         else:
             parquet_path = get_config_item('MASK', 'TRAINING_MASK_PQ', pilot_mode=pilot_mode)
-        
+
         if self.use_s3:
             mask_sub = get_config_item('MASK', 'SUBFOLDER')
             bucket = get_config_item('SHARED', 'OUTPUT_BUCKET')
@@ -705,7 +720,7 @@ class RasterMaskEngine(Engine):
             base_dir = pathlib.Path(self.param_lookup['output_directory'].valueAsText)
             mask_path = base_dir / output_prefix / ecoregion_path / suffix if output_prefix else base_dir / ecoregion_path / suffix
             mask_path.parent.mkdir(parents=True, exist_ok=True)
-    
+
         self.write_message(f"Saving {process_type} mask GeoDataFrame to: {mask_path}", outputs)   
 
         gdf.to_parquet(str(mask_path))
@@ -716,17 +731,17 @@ class RasterMaskEngine(Engine):
         """Standalone 'Merge-Only' function using existing part_*.tif scratch files."""
 
         _set_gdal_s3_options()
-        
+
         scratch_dir = pathlib.Path.home() / f"gdal_scratch_{ecoregion}"
         local_pred_path = scratch_dir / "base_pred.tif"
         local_raw_path = scratch_dir / "raw_training_merge.tif"
         final_compressed_path = scratch_dir / f"training_mask_{ecoregion}.tif"
-        
+
         if not local_pred_path.exists():
             return f"Error: {local_pred_path} not found. Need the base prediction mask to continue."
 
         valid_masks = [str(f) for f in scratch_dir.glob("part_*.tif")]
-        
+
         if not valid_masks:
             return f"Error: No part_*.tif files found in {scratch_dir}"
 
@@ -738,11 +753,11 @@ class RasterMaskEngine(Engine):
                 str(local_pred_path), 
                 options=gdal.TranslateOptions(format="GTiff", creationOptions=["TILED=YES", "BIGTIFF=YES"])
             )
-            
+
             train_ds = gdal.Open(str(local_raw_path), gdal.GA_Update)
             train_band = train_ds.GetRasterBand(1)
             cols, rows = train_ds.RasterXSize, train_ds.RasterYSize
-            
+
             mask_dss = [gdal.Open(partial_mask) for partial_mask in valid_masks]
             mask_bands = [ds.GetRasterBand(1) for ds in mask_dss]
 
@@ -751,16 +766,16 @@ class RasterMaskEngine(Engine):
                 win_y = min(tile_size, rows - y)
                 for x in range(0, cols, tile_size):
                     win_x = min(tile_size, cols - x)
-                    
+
                     prediction_chunk = train_band.ReadAsArray(x, y, win_x, win_y)
                     starting_mask = np.zeros((win_y, win_x), dtype=np.uint8)
 
                     for mb in mask_bands:
                         m_tile = mb.ReadAsArray(x, y, win_x, win_y)
                         starting_mask |= (m_tile > 0).astype(np.uint8)
-                    
+
                     mask_indices = (prediction_chunk == 1) & (starting_mask > 0)
-                    
+
                     if np.any(mask_indices):
                         prediction_chunk[mask_indices] = 2
                         train_band.WriteArray(prediction_chunk, x, y)
@@ -795,7 +810,7 @@ class RasterMaskEngine(Engine):
             bucket = get_config_item('SHARED', 'OUTPUT_BUCKET')
             mask_sub = get_config_item('MASK', 'SUBFOLDER')
             s3_key = f"{ecoregion}/{mask_sub}/training_mask_{ecoregion}.tif"
-            
+
             s3_client.upload_file(str(final_compressed_path), bucket, s3_key)
 
             # CLEANUP ON SUCCESS ONLY
@@ -804,24 +819,26 @@ class RasterMaskEngine(Engine):
             self.write_message(f"Remerge complete! Cleaned up EBS scratch space: {scratch_dir}", outputs)
 
             return f"{ecoregion}: Remerge complete. S3 updated."
-            
+
         except Exception as e:
             self.write_message(f"!!! Error in remerge_training_mask for {ecoregion}: {e}", outputs)
             self.write_message(f"Keeping scratch directory for re-trying: {scratch_dir}", outputs)
             raise e
-            
+
     def run(self, outputs: str, output_prefix: str, manual_downloads=False) -> None:
         """Main run script for RasterMaskEngine"""
+
+        mask_sub = get_config_item('MASK', 'SUBFOLDER')
+        base_prefix = pathlib.Path(output_prefix) if output_prefix else pathlib.Path()
 
         if self.use_s3:
             print('Starting RasterMaskEngine (S3)')
             s3_files = s3fs.S3FileSystem()
             existing_ers = [f.split('/')[-1] for f in s3_files.glob(f"s3://{get_config_item('SHARED', 'OUTPUT_BUCKET')}/ER*")]
 
-            # Create temp directory for subgrid creation
             self.local_tmp_dir = pathlib.Path.home() / "local_tmp_dir"
             self.local_tmp_dir.mkdir(parents=True, exist_ok=True)
-            
+
             gpkg = str(INPUTS / get_config_item('SHARED', 'MASTER_GRIDS'))
             gdf = gpd.read_file(gpkg, layer='Enhanced_EcoRegions_50m').to_crs("EPSG:32617")
             gdf = gdf[gdf['EcoRegion'].isin(existing_ers)]
@@ -829,38 +846,53 @@ class RasterMaskEngine(Engine):
             for _, row in gdf.iterrows():
                 er = row['EcoRegion']
                 if er in self.param_lookup['eco_regions'].value:
+                    mask_results = {'tifs': 0, 'parquets': 0, 'subgrid_layers': 0}
+
                     self.create_s3_prediction_mask(er, output_prefix, row['geometry'].wkt)
-                    
+                    mask_results['tifs'] += 1
+
                     vrts = self.find_provider_vrts(er, manual_downloads, outputs)
                     if vrts:
                         vrt_list = [f"s3://{v}" if not v.startswith('s3://') else v for v in vrts]
-                        # self.write_message(f"- vrt list: {vrt_list}", outputs)
                         result_string = self.create_s3_training_mask(er, vrt_list, output_prefix, outputs)
                         self.write_message(result_string, outputs)
+                        mask_results['tifs'] += 1
 
-                    self.create_mask_vector_files(output_prefix, er, outputs, s3_files=s3_files)
+                    vec_stats = self.create_mask_vector_files(output_prefix, er, outputs, s3_files=s3_files)
+                    mask_results.update(vec_stats)
+
+                    er_prefix = base_prefix / er / mask_sub
+                    self.write_run_manifest(er_prefix, mask_results)
         else:
             print('Starting RasterMaskEngine', flush=True)
-            
-            # Flush GDAL C-cache from prior classes in the run script
             gc.collect()
 
             output_folder = OUTPUTS / output_prefix if output_prefix else OUTPUTS
             ecoregions = [d for d in output_folder.glob('ER_*') if d.is_dir()]
+            mask_results = {er.name: {'tifs': 0, 'parquets': 0, 'subgrid_layers': 0} for er in ecoregions}
 
             self.setup_dask(self.param_lookup['env'], n_workers=3, threads_per_worker=1)
 
             self.client.gather(self.client.map(_create_prediction_mask, [[er, self.param_lookup] for er in ecoregions]))
+            for er in ecoregions:
+                mask_results[er.name]['tifs'] += 1
+
             results = self.client.gather(
                 self.client.map(_create_training_mask, [[er, self.param_lookup] for er in ecoregions])
             )
 
-            for r in results:
+            for er, r in zip(ecoregions, results):
                 print(r, flush=True)
+                if "No VRTs found" not in r:
+                    mask_results[er.name]['tifs'] += 1
 
-            self.close_dask()    
-            gc.collect() # Ensure worker connections and lingering dataset handles are released
+            self.close_dask()
+            gc.collect()
 
             for ecoregion in ecoregions:
                 print('- Starting parquet creation')
-                self.create_mask_vector_files(output_prefix, ecoregion.name, outputs, er_dir=ecoregion)
+                vec_stats = self.create_mask_vector_files(output_prefix, ecoregion.name, outputs, er_dir=ecoregion)
+                mask_results[ecoregion.name].update(vec_stats)
+
+                er_prefix = base_prefix / ecoregion.name / mask_sub
+                self.write_run_manifest(er_prefix, mask_results[ecoregion.name])
