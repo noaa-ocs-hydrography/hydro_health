@@ -23,6 +23,7 @@ from hydro_health.engines.DistanceToShoreEngine import DistanceToShoreEngine
 from hydro_health.engines.RasterVRTEngine import RasterVRTEngine
 from hydro_health.engines.TerrainProductsEngine import TerrainProductsEngine
 from hydro_health.engines.XGBoostModelingEngine import XGBoostModelingEngine
+from hydro_health.engines.CreateDraftUKCEngine import CreateDraftUKCEngine
 from hydro_health.helpers.tools import get_ecoregion_folders
 
 
@@ -192,6 +193,12 @@ def run_sediment_layer_engine(param_lookup: dict[dict], output_prefix: str|bool)
 
     engine = CreateSedimentLayerEngine(param_lookup, output_prefix)
     engine.run()
+
+def run_ukc_layer_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
+    """Entry point for parallel processing of UKC model data"""
+
+    engine = CreateDraftUKCEngine(param_lookup, output_prefix)
+    engine.run()    
 
 def run_hurricane_layer_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
     """Entry point for parallel processing of hurricane model data"""

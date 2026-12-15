@@ -21,10 +21,12 @@ from rasterio.features import rasterize
 from rasterio.merge import merge
 from rasterio.transform import Affine, from_bounds
 from rasterio.vrt import WarpedVRT
-from rasterio.warp import reproject, transform_bounds
+from rasterio.warp import reproject, transform_bounds, transform_geom
 from rasterio.windows import Window, from_bounds as window_from_bounds
-from shapely.geometry import box
+from shapely.errors import ShapelyError
+from shapely.geometry import box, mapping, shape
 from shapely.geometry.base import BaseGeometry
+from shapely.ops import unary_union
 from upath import UPath
 
 from hydro_health.engines.Engine import Engine
@@ -150,11 +152,15 @@ VESSEL_TYPE_CODES: dict[int, tuple[str, str]] = {
 }
 
 
+PASSENGER_CODES = frozenset(code for code, (group, _) in VESSEL_TYPE_CODES.items() if group == "Passenger")
+
+
 @dataclass(frozen=True)
 class RegionalPaths:
     mask: UPath
     draft: UPath
     length: UPath
+    passenger_density: UPath
     passenger_capacity: UPath
     bathy: UPath
     ukc: UPath
@@ -189,8 +195,7 @@ def _read_passenger_capacities(csv_path: UPath) -> tuple[dict[str, float], int]:
 
 def _passenger_vessel_names(vessel_names: pd.Series, vessel_types: pd.Series) -> pd.Series:
     """Return normalized names for passenger-group tracks, indexed by AIS feature."""
-    passenger_codes = [code for code, (group, _) in VESSEL_TYPE_CODES.items() if group == "Passenger"]
-    is_passenger = pd.to_numeric(vessel_types, errors="coerce").isin(passenger_codes)
+    is_passenger = pd.to_numeric(vessel_types, errors="coerce").isin(PASSENGER_CODES)
     return _normalize_vessel_names(vessel_names.where(is_passenger))
 
 
@@ -209,27 +214,53 @@ def _worker_ais(
     field: str,
     capacity_by_name: dict[str, float] | None = None,
     write_raster: bool = True,
+    passenger_region: tuple[BaseGeometry, str] | None = None,
 ) -> tuple[Path | None, set[str]]:
     """Rasterize one month of an AIS-derived vessel attribute."""
     with fiona.open(input_gdb, layer=layer) as src:
-        layer_crs = src.crs
+        layer_crs = src.crs_wkt or src.crs
 
     if orig_crs_wkt and layer_crs:
         orig_box_gdf = gpd.GeoDataFrame({'geometry': [box(*orig_bounds)]}, crs=orig_crs_wkt)
-        read_bounds = tuple(orig_box_gdf.to_crs(layer_crs).total_bounds)
+        raster_bounds = tuple(orig_box_gdf.to_crs(layer_crs).total_bounds)
     else:
-        read_bounds = orig_bounds
+        raster_bounds = orig_bounds
 
-    gdf = gpd.read_file(input_gdb, layer=layer, bbox=read_bounds, ignore_geometry=not write_raster)
-    observed_names = set()
+    read_bounds = raster_bounds
+    region_geometry = None
+    if passenger_region is not None:
+        if not layer_crs:
+            raise ValueError("AIS layer CRS is required to check ecoregion intersections.")
+        boundary, boundary_crs = passenger_region
+        region_geometry = shape(transform_geom(boundary_crs, layer_crs, mapping(boundary)))
+        left, bottom, right, top = region_geometry.bounds
+        if write_raster:
+            raster_left, raster_bottom, raster_right, raster_top = raster_bounds
+            read_bounds = (
+                min(left, raster_left), min(bottom, raster_bottom),
+                max(right, raster_right), max(top, raster_top),
+            )
+        else:
+            read_bounds = left, bottom, right, top
 
-    if field == "PassengerCapacity":
+    gdf = gpd.read_file(input_gdb, layer=layer, bbox=read_bounds)
+    observed_names: set[str] = set()
+
+    is_density = field == "PassengerDensity"
+    is_mean = field in ("Length", "PassengerCapacity")
+    if is_density:
+        if "VesselType" not in gdf.columns:
+            raise ValueError("Missing AIS VesselType column.")
+        values = pd.to_numeric(gdf["VesselType"], errors="coerce").isin(PASSENGER_CODES).astype("uint8")
+    elif field == "PassengerCapacity":
         missing = {"VesselName", "VesselType"}.difference(gdf.columns)
         if missing:
             raise ValueError(f"Missing AIS columns: {', '.join(sorted(missing))}.")
         names = _passenger_vessel_names(gdf["VesselName"], gdf["VesselType"])
-        observed_names = set(names.dropna())
-        observed_names.discard("")
+        if region_geometry is not None:
+            named_tracks = gdf.geometry.loc[names.notna() & names.ne("")]
+            intersecting_tracks = named_tracks[named_tracks.intersects(region_geometry)]
+            observed_names = set(names.loc[intersecting_tracks.index])
         if not write_raster:
             return None, observed_names
 
@@ -247,20 +278,25 @@ def _worker_ais(
 
     gdf[field] = values
     gdf = gdf[np.isfinite(values) & (values > 0)]
+    if read_bounds != raster_bounds:
+        # Tracks beyond the raster read extent are needed only for the match count.
+        left, bottom, right, top = raster_bounds
+        gdf = gdf.cx[left:right, bottom:top]
     if gdf.empty:
         return None, observed_names
 
     if gdf.crs != final_crs_wkt:
         gdf = gdf.to_crs(final_crs_wkt)
 
-    is_mean = field != "Draft"
-    if not is_mean:
+    if field == "Draft":
         gdf = gdf.sort_values(by=field, ascending=True)
     sindex = gdf.sindex
     monthly_tif_path = temp_dir / f"{layer}_{field}.tiff"
     monthly_profile = {**out_meta, "nodata": 0}
     if is_mean:
         monthly_profile.update(count=2, dtype="float64", BIGTIFF="IF_SAFER")
+    elif is_density:
+        monthly_profile.update(BIGTIFF="IF_SAFER")
 
     with rasterio.open(monthly_tif_path, "w", **monthly_profile) as dest:
         for row in range(0, height, block_size):
@@ -282,10 +318,13 @@ def _worker_ais(
                     continue
 
                 shapes = zip(precise_matches.geometry, precise_matches[field])
-                if is_mean:
+                if is_mean or is_density:
                     totals, counts = _rasterize_observations(shapes, win_height, win_width, win_transform)
-                    dest.write(totals, 1, window=window)
-                    dest.write(counts, 2, window=window)
+                    if is_density:
+                        dest.write(counts.astype(np.float32), 1, window=window)
+                    else:
+                        dest.write(totals, 1, window=window)
+                        dest.write(counts, 2, window=window)
                     continue
 
                 burned = rasterize(
@@ -352,7 +391,7 @@ def _mean_observation_window(
 
 
 class CreateDraftUKCEngine(Engine):
-    """Build annual passenger capacity, length, draft, and UKC rasters."""
+    """Build annual passenger density, capacity, length, draft, and UKC rasters."""
 
     def __init__(self, param_lookup: dict, output_prefix: str | bool = False) -> None:
         super().__init__()
@@ -382,13 +421,14 @@ class CreateDraftUKCEngine(Engine):
         low_res_dir = output_root / "low_res"
         drafts_dir = low_res_dir / "drafts"
         lengths_dir = low_res_dir / "lengths"
+        passenger_density_dir = low_res_dir / "passenger_density"
         passenger_capacity_dir = low_res_dir / "passenger_capacity"
         ukc_dir = low_res_dir / "ukc"
         mosaic_scope = self._mosaic_scope(eco_regions)
 
         batches = {}
         self.length_batches = {}
-        self.passenger_capacity_batches = {}
+        self.passenger_batches = {}
         for resolution, suffix, bathy_tag, master_bathy in (
             (100, "", "", True),
             (100, "_offshore", "_Offshore", True),
@@ -397,6 +437,7 @@ class CreateDraftUKCEngine(Engine):
             bathy_dir = low_res_dir / f"{resolution}m"
             bathy_name = f"BlueTopo_Bathy_Mosaic{bathy_tag}_{resolution}m.tiff"
             length_name = f"AIS_2024_Annual_Mean_Length_{resolution}m.tiff"
+            density_name = f"AIS_2024_Annual_Passenger_Density_{resolution}m.tiff"
             capacity_name = f"AIS_2024_Annual_Mean_Passenger_Capacity_{resolution}m.tiff"
             regional_paths = {}
             for region in eco_regions:
@@ -409,6 +450,7 @@ class CreateDraftUKCEngine(Engine):
                     mask=ais_input_dir / f"{region}_binary_mask_EPSG6350_{resolution}m.tiff",
                     draft=drafts_dir / f"{region}_AIS_2024_Annual_Max_Draft_{resolution}m.tiff",
                     length=lengths_dir / f"{region}_{length_name}",
+                    passenger_density=passenger_density_dir / f"{region}_{density_name}",
                     passenger_capacity=passenger_capacity_dir / f"{region}_{capacity_name}",
                     bathy=bathy_path,
                     ukc=ukc_dir / f"{region}_UKC_Mosaic_{resolution}m{suffix}.tiff",
@@ -417,8 +459,7 @@ class CreateDraftUKCEngine(Engine):
             batches[resolution, suffix] = mosaic_path, regional_paths
             length_mosaic = lengths_dir / f"{mosaic_scope}Mosaic_{length_name}"
             self.length_batches.setdefault(resolution, (length_mosaic, regional_paths))
-            capacity_mosaic = passenger_capacity_dir / f"{mosaic_scope}Mosaic_{capacity_name}"
-            self.passenger_capacity_batches.setdefault(resolution, (capacity_mosaic, regional_paths))
+            self.passenger_batches.setdefault(resolution, regional_paths)
 
         return batches
 
@@ -476,19 +517,22 @@ class CreateDraftUKCEngine(Engine):
         output_path: UPath,
         field: str,
         capacity_by_name: dict[str, float] | None = None,
+        passenger_region: tuple[BaseGeometry, str] | None = None,
     ) -> bool:
-        is_mean = field != "Draft"
+        is_density = field == "PassengerDensity"
+        is_mean = field in ("Length", "PassengerCapacity")
         product = {
+            "PassengerDensity": "passenger vessel density",
             "Draft": "maximum draft",
             "Length": "mean vessel length",
             "PassengerCapacity": "mean passenger capacity",
         }[field]
         self.write_message(f"Processing annual {product} for {eco_region} at {resolution} m.", OUTPUTS)
         try:
-            use_existing = output_path.is_file()
+            use_existing = not self.overwrite and output_path.is_file()
             if use_existing:
                 self.write_message(f"Using existing {product} raster {output_path}.", OUTPUTS)
-                if field != "PassengerCapacity":
+                if passenger_region is None:
                     return True
             if not mask_path.is_file():
                 self.write_message(f"Skipping {eco_region}. Mask missing at {mask_path}.", OUTPUTS)
@@ -533,13 +577,13 @@ class CreateDraftUKCEngine(Engine):
                 "crs": target_crs,
                 "count": 1,
                 "dtype": "float32",
-                "nodata": self.nodata_val,
+                "nodata": self.nodata_value,
                 "compress": "lzw",
                 "tiled": True,
                 "blockxsize": 1024,
                 "blockysize": 1024,
             }
-            block_size = 1024 if is_mean else 4096
+            block_size = 4096 if field == "Draft" else 1024
             orig_crs_wkt = orig_crs.to_wkt()
             target_crs_wkt = target_crs.to_wkt()
 
@@ -554,6 +598,7 @@ class CreateDraftUKCEngine(Engine):
                             _worker_ais, layer, str(self.input_gdb), orig_bounds,
                             orig_crs_wkt, target_crs_wkt, Path(temp_dir), profile,
                             height, width, transform, block_size, field, capacity_by_name, not use_existing,
+                            passenger_region,
                         ): layer
                         for layer in ais_layers
                     }
@@ -577,7 +622,7 @@ class CreateDraftUKCEngine(Engine):
                     return True
                 if not valid_monthly_tifs:
                     self.write_message(f"No valid {product} observations found for {eco_region}.", OUTPUTS)
-                    if field != "PassengerCapacity":
+                    if field in ("Draft", "Length"):
                         return False
 
                 sources = [stack.enter_context(rasterio.open(path)) for path in valid_monthly_tifs]
@@ -601,12 +646,17 @@ class CreateDraftUKCEngine(Engine):
 
                                 valid_mask = mask_chunk > 0
                                 if is_mean:
-                                    result = _mean_observation_window(sources, window, valid_mask, self.nodata_val)
+                                    result = _mean_observation_window(sources, window, valid_mask, self.nodata_value)
+                                elif is_density:
+                                    result = np.zeros(shape, dtype=np.float32)
+                                    for src in sources:
+                                        result += src.read(1, window=window)
+                                    result[~valid_mask] = self.nodata_value
                                 else:
                                     result = np.zeros(shape, dtype=np.float32)
                                     for src in sources:
                                         np.maximum(result, src.read(1, window=window), out=result)
-                                    result[~valid_mask | (result == 0)] = self.nodata_val
+                                    result[~valid_mask | (result == 0)] = self.nodata_value
                                 dest.write(result, 1, window=window)
 
             self.write_message(f"Saved annual {product} to {output_path}.", OUTPUTS)
@@ -621,6 +671,9 @@ class CreateDraftUKCEngine(Engine):
         """Align bathymetry to the draft raster and subtract draft from water depth."""
         self.write_message(f"Processing UKC for {eco_region} at {resolution} m.", OUTPUTS)
         try:
+            if not self.overwrite and ukc_path.is_file():
+                self.write_message(f"Using existing regional UKC raster {ukc_path}.", OUTPUTS)
+                return True
             if not bathy_path.is_file():
                 self.write_message(f"Skipping {eco_region}. Bathymetry mosaic missing at {bathy_path}.", OUTPUTS)
                 return False
@@ -633,10 +686,10 @@ class CreateDraftUKCEngine(Engine):
                     "height": draft_src.height,
                     "width": draft_src.width,
                     "dtype": "float32",
-                    "nodata": self.nodata_val,
+                    "nodata": self.nodata_value,
                 }
                 out_profile = draft_src.profile.copy()
-                out_profile.update(dtype="float32", nodata=self.nodata_val, BIGTIFF="YES")
+                out_profile.update(dtype="float32", nodata=self.nodata_value, BIGTIFF="YES")
                 with self._stage_output(ukc_path) as staged_path:
                     with WarpedVRT(bathy_src, **vrt_options) as vrt_bathy:
                         with rasterio.open(staged_path, "w", **out_profile) as dest:
@@ -645,7 +698,7 @@ class CreateDraftUKCEngine(Engine):
                                 bathy = vrt_bathy.read(1, window=window, masked=True)
                                 valid = ~(np.ma.getmaskarray(draft) | np.ma.getmaskarray(bathy))
                                 valid &= np.isfinite(draft.data) & np.isfinite(bathy.data)
-                                ukc = np.full(draft.shape, self.nodata_val, dtype=np.float32)
+                                ukc = np.full(draft.shape, self.nodata_value, dtype=np.float32)
                                 ukc[valid] = np.abs(bathy.data[valid]) - draft.data[valid]
                                 dest.write(ukc, 1, window=window)
 
@@ -661,6 +714,9 @@ class CreateDraftUKCEngine(Engine):
 
     def _merge_regional_rasters(self, regional_paths: list[UPath], mosaic_path: UPath) -> None:
         """Mosaic regional rasters on their common output grid."""
+        if not self.overwrite and mosaic_path.is_file():
+            self.write_message(f"Using existing mosaic {mosaic_path}.", OUTPUTS)
+            return
         if not regional_paths:
             self.write_message(f"No regional rasters available for {mosaic_path}.", OUTPUTS)
             return
@@ -668,14 +724,14 @@ class CreateDraftUKCEngine(Engine):
         self.write_message(f"Merging {len(regional_paths)} regional rasters into {mosaic_path}.", OUTPUTS)
         with ExitStack() as stack:
             sources = [stack.enter_context(rasterio.open(str(path))) for path in regional_paths]
-            mosaic_data, mosaic_transform = merge(sources, nodata=self.nodata_val)
+            mosaic_data, mosaic_transform = merge(sources, nodata=self.nodata_value)
             profile = sources[0].meta.copy()
             profile.update(
                 driver="GTiff",
                 height=mosaic_data.shape[1],
                 width=mosaic_data.shape[2],
                 transform=mosaic_transform,
-                nodata=self.nodata_val,
+                nodata=self.nodata_value,
                 compress="lzw",
                 tiled=True,
                 blockxsize=1024,
@@ -688,51 +744,93 @@ class CreateDraftUKCEngine(Engine):
 
         self.write_message(f"Saved mosaic to {mosaic_path}.", OUTPUTS)
 
-    def _run_passenger_capacity(self) -> dict[str, float] | None:
-        """Generate passenger-capacity rasters and retain the lookup for coverage reporting."""
+    def _passenger_region_boundaries(
+        self, eco_regions: list[str]
+    ) -> dict[str, tuple[BaseGeometry, str]]:
+        """Read selected ecoregion polygons for the passenger match counts."""
+        parts: dict[str, list[BaseGeometry]] = {region: [] for region in eco_regions}
+        boundaries = {}
+        try:
+            with fiona.open(str(self.master_grids_path), layer="Enhanced_EcoRegions_50m") as src:
+                crs = src.crs_wkt or src.crs
+                if not crs:
+                    raise ValueError("The ecoregion layer has no CRS.")
+                crs_wkt = rasterio.crs.CRS.from_user_input(crs).to_wkt()
+                for feature in src:
+                    region = feature["properties"]["EcoRegion"]
+                    if region in parts and feature["geometry"] is not None:
+                        geometry = shape(feature["geometry"])
+                        if geometry.geom_type in {"Polygon", "MultiPolygon"} and not geometry.is_empty:
+                            parts[region].append(geometry)
+            for region, region_parts in parts.items():
+                if region_parts:
+                    boundaries[region] = unary_union(region_parts), crs_wkt
+        except (OSError, ValueError, KeyError, fiona.errors.FionaError, ShapelyError) as error:
+            self.write_message(f"Could not read passenger ecoregion boundaries: {error}", OUTPUTS)
+        return boundaries
+
+    def _run_passenger_capacity(self, eco_regions: list[str]) -> None:
+        """Generate passenger-capacity rasters and report vessel-name matches."""
         self._observed_passenger_names: set[str] = set()
-        self._passenger_coverage_incomplete = False
+        coverage_incomplete = False
         try:
             capacities, conflicting_names = _read_passenger_capacities(self.ferry_csv_path)
         except (OSError, ValueError) as error:
             self.write_message(f"Skipping passenger capacity. Could not load {self.ferry_csv_path}: {error}", OUTPUTS)
-            return None
+            return
 
         self.write_message(
             f"Loaded capacity for {len(capacities)} ferry names. "
             f"Excluded {conflicting_names} names with conflicting capacities.",
             OUTPUTS,
         )
-        for resolution, (mosaic_path, regional_paths) in self.passenger_capacity_batches.items():
-            completed_paths = []
+        boundaries = self._passenger_region_boundaries(eco_regions)
+        missing_boundaries = sorted(set(eco_regions) - boundaries.keys())
+        if missing_boundaries:
+            coverage_incomplete = True
+            self.write_message(
+                f"Missing ecoregion boundaries for passenger match counts in {', '.join(missing_boundaries)}.",
+                OUTPUTS,
+            )
+        for resolution, regional_paths in self.passenger_batches.items():
             for eco_region, paths in regional_paths.items():
-                if self._generate_annual_ais_raster(
-                    eco_region, resolution, paths.mask, paths.passenger_capacity, "PassengerCapacity", capacities
+                if not self._generate_annual_ais_raster(
+                    eco_region, resolution, paths.mask, paths.passenger_capacity, "PassengerCapacity", capacities,
+                    boundaries.get(eco_region),
                 ):
-                    completed_paths.append(paths.passenger_capacity)
+                    coverage_incomplete = True
 
-            if len(completed_paths) != len(regional_paths):
-                self._passenger_coverage_incomplete = True
-                self.write_message(f"Skipping {mosaic_path} because some selected regions failed.", OUTPUTS)
-                continue
-
-            try:
-                self._merge_regional_rasters(completed_paths, mosaic_path)
-            except Exception as error:
-                self.write_message(f"Passenger capacity mosaic failed for {mosaic_path}: {error}", OUTPUTS)
-
-        return capacities
+        if not boundaries:
+            return
+        total = len(self._observed_passenger_names)
+        unmatched = len(self._observed_passenger_names - capacities.keys())
+        scope = "AIS tracks intersecting the selected ecoregions"
+        if coverage_incomplete:
+            scope += " (some inputs failed)"
+        self.write_message(
+            f"Passenger capacity matches in {scope}: {total:,} unique passenger vessel names, "
+            f"{total - unmatched:,} matched, {unmatched:,} without a usable CSV capacity.",
+            OUTPUTS,
+        )
 
     def run(self) -> None:
-        """Process passenger capacity, length, draft, and UKC in that order."""
-        self.write_message("Starting annual passenger capacity, vessel length, draft, and UKC processing.", OUTPUTS)
+        """Process passenger density, capacity, length, draft, and UKC in that order."""
+        self.write_message(
+            "Starting annual passenger density, passenger capacity, vessel length, draft, and UKC processing.",
+            OUTPUTS,
+        )
         eco_regions = list(dict.fromkeys(self.param_lookup["eco_regions"].value))
         if not eco_regions:
             self.write_message("No ecoregions selected.", OUTPUTS)
             return
 
         batches = self._resolve_paths(eco_regions)
-        passenger_capacities = self._run_passenger_capacity()
+        for resolution, regional_paths in self.passenger_batches.items():
+            for eco_region, paths in regional_paths.items():
+                self._generate_annual_ais_raster(
+                    eco_region, resolution, paths.mask, paths.passenger_density, "PassengerDensity",
+                )
+        self._run_passenger_capacity(eco_regions)
         for resolution, (mosaic_path, regional_paths) in self.length_batches.items():
             completed_paths = []
             for eco_region in eco_regions:
@@ -761,17 +859,5 @@ class CreateDraftUKCEngine(Engine):
                 self.write_message(f"Skipping {mosaic_path} because some selected regions failed.", OUTPUTS)
                 continue
             self.merge_regional_ukc(completed_paths, mosaic_path)
-
-        if passenger_capacities is not None:
-            total = len(self._observed_passenger_names)
-            unmatched = len(self._observed_passenger_names - passenger_capacities.keys())
-            scope = "scanned AIS tracks"
-            if self._passenger_coverage_incomplete:
-                scope += " (some inputs failed)"
-            self.write_message(
-                f"Passenger capacity matches in {scope}: {total:,} unique passenger vessel names, "
-                f"{total - unmatched:,} matched, {unmatched:,} without a usable CSV capacity.",
-                OUTPUTS,
-            )
 
         self.write_message("Finished processing the selected ecoregions.", OUTPUTS)
