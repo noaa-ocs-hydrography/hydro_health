@@ -98,7 +98,7 @@ def _grid_single_vrt_s3(params: list) -> str:
         nodata_val, creation_options = _get_warp_params(vrt_ds)
         
         # Start at year: e.g. 2016_DEM_NOAA_NGS_48372
-        provider_folder_name = '_'.join(base_stem.split('_')[1:])
+        provider_folder_name = '_'.join(base_stem.split('_')[2:])
         digital_coast_folder = pathlib.Path(vrt_s3_path).parents[0]
         
         shp_search_path = f"{digital_coast_folder}/{provider_folder_name}/**/*.shp"
@@ -211,7 +211,7 @@ def _grid_single_vrt_local(params: list) -> str:
         
         outputs = param_lookup['output_directory'].valueAsText
         # Start at year: e.g. 2016_DEM_NOAA_NGS_48372
-        vrt_data_folder = vrt.parent / '_'.join(base_stem.split('_')[1:])
+        vrt_data_folder = vrt.parent / '_'.join(base_stem.split('_')[2:])
         
         # Look for tileindex shapefiles first, fall back to any shapefile if needed
         shp_list = list(vrt_data_folder.rglob('tileindex*.shp'))
@@ -343,7 +343,7 @@ class GridDigitalCoastEngine(Engine):
                         continue
 
                     base_stem = _strip_dts_suffix(vrt_stem)
-                    vrt_provider = '_'.join(base_stem.split('_')[2:])  # Start after year
+                    vrt_provider = '_'.join(base_stem.split('_')[3:])  # Start after year
                     if vrt_provider.lower() in approved_providers:
                         approved_vrt_files.append(vrt)
                     else:
@@ -372,7 +372,7 @@ class GridDigitalCoastEngine(Engine):
         is_dts = data_type == 'DistanceToShore'
 
         for ecoregion in ecoregions:
-            print(f"Gridding local ecoregion: {ecoregion.stem}")
+            print(f"- Gridding local ecoregion: {ecoregion.stem}")
             
             bt_sub_path = ecoregion / get_config_item('BLUETOPO', 'SUBFOLDER') / 'BlueTopo'
             bluetopo_grids = [f.stem for f in bt_sub_path.iterdir() if f.is_dir()] if bt_sub_path.exists() else []
@@ -390,7 +390,7 @@ class GridDigitalCoastEngine(Engine):
                         continue
 
                     base_stem = _strip_dts_suffix(vrt.stem)
-                    vrt_provider = '_'.join(base_stem.split('_')[2:])  # Start after year
+                    vrt_provider = '_'.join(base_stem.split('_')[3:])  # Start after year
                     if vrt_provider.lower() in approved_providers:
                         approved_vrt_files.append(vrt)
 
