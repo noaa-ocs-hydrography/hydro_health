@@ -56,14 +56,13 @@ def _process_tile(param_inputs: list) -> str:
         engine.create_catzoc_all(tiff_file_path, increased_scale=True)
         engine.create_catzoc_latest(tiff_file_path, increased_scale=True)
         engine.create_slope(tiff_file_path)
+        engine.set_ground_to_nodata(tiff_file_path)
 
         mb_tiff_file = engine.rename_multiband(tiff_file_path)
         engine.multiband_to_singleband(mb_tiff_file, band=1)
         engine.multiband_to_singleband(mb_tiff_file, band=2)
         if mb_tiff_file.exists():
             mb_tiff_file.unlink()
-
-        # engine.set_ground_to_nodata(tiff_file_path)  # Need positive values for DistanceToShoreEngine
 
         if param_lookup['env'] == 'aws':
             print(f"[{tile_id}] Uploading output rasters to S3...")
