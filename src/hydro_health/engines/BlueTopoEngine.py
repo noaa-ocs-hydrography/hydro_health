@@ -63,6 +63,8 @@ def _process_tile(param_inputs: list) -> str:
         if mb_tiff_file.exists():
             mb_tiff_file.unlink()
 
+        # engine.set_ground_to_nodata(tiff_file_path)  # Need positive values for DistanceToShoreEngine
+
         if param_lookup['env'] == 'aws':
             print(f"[{tile_id}] Uploading output rasters to S3...")
             tile_folder = tiff_file_path.parents[0]
