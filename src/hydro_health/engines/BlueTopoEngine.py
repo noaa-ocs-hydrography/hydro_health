@@ -56,7 +56,7 @@ def _process_tile(param_inputs: list) -> str:
         engine.create_catzoc_all(tiff_file_path, increased_scale=True)
         engine.create_catzoc_latest(tiff_file_path, increased_scale=True)
         engine.create_slope(tiff_file_path)
-        engine.set_ground_to_nodata(tiff_file_path)
+        # engine.set_ground_to_nodata(tiff_file_path)  # handled in pre-processor
 
         mb_tiff_file = engine.rename_multiband(tiff_file_path)
         engine.multiband_to_singleband(mb_tiff_file, band=1)
