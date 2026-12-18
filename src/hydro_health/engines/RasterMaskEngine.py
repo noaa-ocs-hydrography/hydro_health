@@ -621,6 +621,8 @@ class RasterMaskEngine(Engine):
         bucket = get_config_item('SHARED', 'OUTPUT_BUCKET')
         dc_sub = get_config_item('DIGITALCOAST', 'SUBFOLDER')
 
+        # TODO _DTS.tif files don't match approved providers and are excluded
+        # Might be worth explicitly skipping them
         approved_providers = [p.lower() for p in get_approved_providers(ecoregion)]
 
         search_paths = [f"s3://{bucket}/{ecoregion}/{dc_sub}/DigitalCoast"]

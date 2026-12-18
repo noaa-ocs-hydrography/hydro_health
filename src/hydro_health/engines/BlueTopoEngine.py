@@ -87,6 +87,12 @@ class BlueTopoEngine(Engine):
         if self.param_lookup['env'] == 'aws':
             self.scratch_dir.mkdir(parents=True, exist_ok=True)
 
+    def _extract_bluetopo_date(self, filename: str, tile_id: str) -> str | None:
+        """Extract YYYYMMDD date from a BlueTopo filename for the given tile_id."""
+
+        match = re.match(rf"^BlueTopo_{re.escape(tile_id)}_([0-9]{{8}})(?:_|\.)", filename, re.I)
+        return match.group(1) if match else None
+
     def get_bucket(self) -> boto3.resource:
         """Connect to public anonymous NOAA OCS National Bathymetry S3 Bucket."""
 
@@ -126,6 +132,7 @@ class BlueTopoEngine(Engine):
             beginning_prefix = base_dest_dir
 
         found_files = False
+        newest_date = None
         for obj_summary in nbs_bucket.objects.filter(Prefix=f"BlueTopo/{tile_id}"):
             found_files = True
             current_file = beginning_prefix / ecoregion_id / get_config_item('BLUETOPO', 'SUBFOLDER') / obj_summary.key
@@ -133,6 +140,22 @@ class BlueTopoEngine(Engine):
             if current_file.suffix in ('.tiff', '.tif', '.xml'):
                 tile_folder = current_file.parents[0]
                 tile_folder.mkdir(parents=True, exist_ok=True)
+
+                incoming_date = self._extract_bluetopo_date(current_file.name, tile_id)
+                if incoming_date and (newest_date is None or incoming_date > newest_date):
+                    newest_date = incoming_date
+
+                if incoming_date and self.param_lookup['env'] != 'aws':
+                    for existing_file in tile_folder.glob(f"BlueTopo_{tile_id}_*"):
+                        if not existing_file.is_file():
+                            continue
+                        existing_date = self._extract_bluetopo_date(existing_file.name, tile_id)
+                        if existing_date and existing_date < incoming_date:
+                            self.write_message(
+                                f"[{tile_id}] Removing older local file: {existing_file.name}",
+                                output_folder
+                            )
+                            existing_file.unlink()
 
                 self.write_message(f'Downloading: {current_file.name}', output_folder)
 
@@ -521,18 +544,50 @@ class BlueTopoEngine(Engine):
         )
 
     def upload_current_tiles_to_s3(self, tile_folder: pathlib.Path, temp_folder: pathlib.Path) -> None:
-        """Upload target generated GeoTIFF files to destination S3 output bucket."""
+        """Upload target generated GeoTIFF files to destination S3 output bucket and prune older dated versions."""
 
         s3_client = boto3.client('s3')
         bucket_name = get_config_item('SHARED', 'OUTPUT_BUCKET')
+        output_dir = self.param_lookup['output_directory'].valueAsText
 
-        for tiff_file in tile_folder.glob('*.tiff'):
-            s3_path = tiff_file.relative_to(temp_folder)
+        tile_id = tile_folder.name
+        new_files = list(tile_folder.glob('*.tiff'))
+
+        newest_date = None
+        for tiff_file in new_files:
+            file_date = self._extract_bluetopo_date(tiff_file.name, tile_id)
+            if file_date and (newest_date is None or file_date > newest_date):
+                newest_date = file_date
+
+        for tiff_file in new_files:
+            s3_path = tiff_file.relative_to(temp_folder).as_posix()
             self.write_message(
                 f'Uploading {tiff_file.name} to s3://{bucket_name}/{s3_path}',
-                self.param_lookup['output_directory'].valueAsText
+                output_dir
             )
-            s3_client.upload_file(str(tiff_file), bucket_name, str(s3_path))
+            s3_client.upload_file(str(tiff_file), bucket_name, s3_path)
+
+        if newest_date:
+            s3_prefix = f"{tile_folder.relative_to(temp_folder).as_posix()}/BlueTopo_{tile_id}_"
+            paginator = s3_client.get_paginator('list_objects_v2')
+            keys_to_delete = []
+
+            for page in paginator.paginate(Bucket=bucket_name, Prefix=s3_prefix):
+                for obj in page.get('Contents', []):
+                    key = obj['Key']
+                    name = key.rsplit('/', 1)[-1]
+                    existing_date = self._extract_bluetopo_date(name, tile_id)
+                    if existing_date and existing_date < newest_date:
+                        keys_to_delete.append({'Key': key})
+
+            for i in range(0, len(keys_to_delete), 1000):
+                batch = keys_to_delete[i:i + 1000]
+                for item in batch:
+                    self.write_message(
+                        f"[{tile_id}] Deleting older S3 object: s3://{bucket_name}/{item['Key']}",
+                        output_dir
+                    )
+                s3_client.delete_objects(Bucket=bucket_name, Delete={'Objects': batch})
 
     def print_async_results(self, results: list[str], output_folder: str) -> None:
         """Log async job outputs."""

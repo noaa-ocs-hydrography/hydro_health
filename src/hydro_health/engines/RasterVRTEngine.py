@@ -24,6 +24,7 @@ def _set_gdal_s3_options() -> None:
     gdal.SetConfigOption('VSI_CACHE_SIZE', '25000000')  # 25 MB RAM cache pool per thread
     gdal.SetConfigOption('GDAL_HTTP_MERGE_CONSECUTIVE_RANGES', 'YES')
     gdal.SetConfigOption('GDAL_HTTP_MULTIPLEX', 'YES')
+    gdal.SetConfigOption('GDAL_PAM_ENABLED', 'NO')  # Prevents writing .aux.xml to /vsis3/
 
 
 def _read_geotiff_metadata(raw_prefix: str) -> dict:
