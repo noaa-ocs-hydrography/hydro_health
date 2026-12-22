@@ -183,7 +183,8 @@ def test_build_output_vrts_bluetopo(victim, tmp_path):
         victim.build_output_vrts(tmp_path, output_geotiffs, 'BlueTopo', file_type='elevation')
 
         mock_options.assert_called_once_with(
-            resampleAlg='bilinear',
+            resampleAlg='near',
+            resolution='highest',
             allowProjectionDifference=False,
             srcNodata=-9999.0,
             VRTNodata=-9999.0
@@ -220,7 +221,7 @@ def test_build_output_vrts_digitalcoast(victim, tmp_path):
 
 
 def test_build_output_vrts_distancetoshore(victim, tmp_path):
-    """Tests VRT filename convention for DistanceToShore."""
+    """Tests VRT filename convention for DigitalCoast shore (DTS) files."""
     tile_a = tmp_path / "tile_a.tif"
     tile_a.touch()
 
@@ -234,7 +235,7 @@ def test_build_output_vrts_distancetoshore(victim, tmp_path):
     with patch(f'{ENGINE_PATH}.gdal.BuildVRT') as mock_build, \
          patch(f'{ENGINE_PATH}.gdal.BuildVRTOptions') as mock_options:
 
-        victim.build_output_vrts(tmp_path, output_geotiffs, 'DistanceToShore')
+        victim.build_output_vrts(tmp_path, output_geotiffs, 'DigitalCoast', file_type='shore')
 
         expected_vrt = str(tmp_path / 'mosaic_NOAA_DTS.vrt')
         mock_build.assert_called_once_with(expected_vrt, [str(tile_a)], options=mock_options.return_value)
@@ -244,7 +245,8 @@ def test_run_local_bluetopo(victim, tmp_path):
     """Tests the BlueTopo local branch in run()."""
     with patch(f'{ENGINE_PATH}.get_config_item', return_value="subfolder"), \
          patch.object(victim, 'get_local_bluetopo_geotiffs', return_value={}) as mock_get_bt, \
-         patch.object(victim, 'build_output_vrts') as mock_build_vrt:
+         patch.object(victim, 'build_output_vrts') as mock_build_vrt, \
+         patch.object(victim, 'write_run_manifest') as mock_manifest:
 
         target_dir = tmp_path / "ER1" / "subfolder" / "BlueTopo"
         target_dir.mkdir(parents=True)
@@ -259,13 +261,15 @@ def test_run_local_bluetopo(victim, tmp_path):
 
         mock_get_bt.assert_called_once()
         mock_build_vrt.assert_called_once()
+        mock_manifest.assert_called_once()
 
 
 def test_run_local_digitalcoast_excludes_original_and_unused(victim, tmp_path):
     """Tests that local DigitalCoast discovery excludes original, distance_to_shore, and unused_providers."""
     with patch(f'{ENGINE_PATH}.get_config_item', return_value="subfolder"), \
          patch.object(victim, 'get_local_digitalcoast_geotiffs', return_value={}) as mock_get_dc, \
-         patch.object(victim, 'build_output_vrts') as mock_build_vrt:
+         patch.object(victim, 'build_output_vrts') as mock_build_vrt, \
+         patch.object(victim, 'write_run_manifest') as mock_manifest:
 
         target_dir = tmp_path / "prefix" / "ER_3" / "subfolder" / "DigitalCoast"
         provider_a = target_dir / "ProviderA"
@@ -296,6 +300,7 @@ def test_run_local_digitalcoast_excludes_original_and_unused(victim, tmp_path):
 
         mock_get_dc.assert_called_once_with([valid_tile])
         mock_build_vrt.assert_called_once()
+        mock_manifest.assert_called_once()
 
 
 def test_run_aws_digitalcoast_excludes_original(victim, tmp_path):
@@ -317,9 +322,10 @@ def test_run_aws_digitalcoast_excludes_original(victim, tmp_path):
     ]
 
     with patch(f'{ENGINE_PATH}.s3fs.S3FileSystem', return_value=mock_s3fs), \
-         patch(f'{ENGINE_PATH}.get_config_item', side_effect=["bucket", "subfolder"]), \
+         patch(f'{ENGINE_PATH}.get_config_item', side_effect=["bucket", "subfolder", "subfolder"]), \
          patch.object(victim, 'get_s3_digitalcoast_geotiffs', return_value={}) as mock_get_s3_dc, \
-         patch.object(victim, 'build_output_vrts') as mock_build_vrt:
+         patch.object(victim, 'build_output_vrts') as mock_build_vrt, \
+         patch.object(victim, 'write_run_manifest') as mock_manifest:
 
         victim.run(
             output_folder=str(tmp_path),
@@ -333,3 +339,4 @@ def test_run_aws_digitalcoast_excludes_original(victim, tmp_path):
         )
         mock_build_vrt.assert_called_once()
         victim.close_dask.assert_called_once()
+        mock_manifest.assert_called_once()

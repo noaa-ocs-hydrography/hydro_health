@@ -348,8 +348,9 @@ class BlueTopoEngine(Engine):
             crs=native_crs, transform=transform, nodata=nodata
         ) as dst:
             dst.write(reclassified_band, 1)
-            dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.nearest)
-            dst.update_tags(ns='rio_overview', resampling='nearest')
+
+        if output_path.exists():
+            self.finalize_cog(output_path)
 
     def create_catzoc_latest(self, tiff_file_path: pathlib.Path, increased_scale: bool = False) -> None:
         """Generate an Initial Survey Score (ISS) raster using the most recent survey date."""
@@ -404,8 +405,9 @@ class BlueTopoEngine(Engine):
             crs=native_crs, transform=transform, nodata=nodata
         ) as dst:
             dst.write(reclassified_band, 1)
-            dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.nearest)
-            dst.update_tags(ns='rio_overview', resampling='nearest')
+
+        if output_path.exists():
+            self.finalize_cog(output_path)
 
     def create_survey_end_date_tiff(self, tiff_file_path: pathlib.Path) -> None:
         """Create survey end date tiffs from contributor band values in the XML file."""
@@ -459,8 +461,9 @@ class BlueTopoEngine(Engine):
             crs=native_crs, transform=transform, nodata=nodata
         ) as dst:
             dst.write(reclassified_band, 1)
-            dst.build_overviews([2, 4, 8, 16], rasterio.enums.Resampling.nearest)
-            dst.update_tags(ns='rio_overview', resampling='nearest')
+
+        if output_path.exists():
+            self.finalize_cog(output_path)
 
     def create_slope(self, tiff_file_path: pathlib.Path) -> None:
         """Generate a slope COG raster from the DEM with edge computation enabled."""

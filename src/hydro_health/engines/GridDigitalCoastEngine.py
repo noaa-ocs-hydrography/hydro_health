@@ -110,7 +110,7 @@ def _grid_single_vrt_s3(params: list) -> str:
         elif shp_matches:
             target_shp = shp_matches[0]
         else:
-            return f" - Skipped: No shapefile for {vrt_stem}"
+            return {"message": f" - Skipped: No shapefile for {vrt_stem}", "tiled_count": 0}
 
         with tempfile.TemporaryDirectory() as tmpdir:
             shp_base_name = target_shp.rsplit('.', 1)[0]
@@ -139,6 +139,7 @@ def _grid_single_vrt_s3(params: list) -> str:
 
         tiled_sub = get_config_item('DIGITALCOAST', 'TILED_SUBFOLDER')
 
+        tiled_count = 0
         for _, tile_row in intersecting_tiles.iterrows():
             folder_name = tile_row['tile']
             out_filename = _build_output_filename(vrt_stem, folder_name)
@@ -182,14 +183,15 @@ def _grid_single_vrt_s3(params: list) -> str:
             final_ds = None
 
             s3_files.put(local_tmp_path, s3_out_file)
+            tiled_count += 1
             if os.path.exists(local_tmp_path):
                 os.remove(local_tmp_path)
             gdal.Unlink(in_memory_geojson)
             engine.write_message(f" - Processed S3: {s3_out_file}", param_lookup['output_directory'].valueAsText)
 
-        return f" - Processed S3: {vrt_stem}"
+        return {"message": f" - Processed S3: {vrt_stem} ({tiled_count} files)", "tiled_count": tiled_count}
     except Exception as e:
-        return f" - S3 Error on {vrt_stem}: {str(e)}"
+        return {"message": f" - S3 Error on {vrt_stem}: {str(e)}", "tiled_count": 0}
     finally:
         vrt_ds = None
 
@@ -223,7 +225,7 @@ def _grid_single_vrt_local(params: list) -> str:
             ]
             
         if not shp_list:
-            return f" - Skipped: No local shp for {vrt.name}"
+            return {"message": f" - Skipped: No local shp for {vrt.name}", "tiled_count": 0}
             
         # Read the shapefile and dissolve on the fly
         raw_gdf = gpd.read_file(shp_list[0])
@@ -247,6 +249,7 @@ def _grid_single_vrt_local(params: list) -> str:
 
         tiled_sub = get_config_item('DIGITALCOAST', 'TILED_SUBFOLDER')
 
+        tiled_count = 0
         for _, tile_row in intersecting_tiles.iterrows():
             folder_name = tile_row['tile']
             out_dir = ecoregion / tiled_sub / folder_name
@@ -289,12 +292,13 @@ def _grid_single_vrt_local(params: list) -> str:
             final_ds = gdal.Open(str(out_file), gdal.GA_Update)
             final_ds.BuildOverviews("BILINEAR", [2, 4, 8])
             final_ds = None
+            tiled_count += 1
             
             gdal.Unlink(in_memory_geojson)
             engine.write_message(f" - Processed Local: {out_file}", param_lookup['output_directory'].valueAsText)
-        return f" - Processed Local: {vrt.name}"
+        return {"message": f" - Processed Local: {vrt.name}", "tiled_count": tiled_count}
     except Exception as e:
-        return f" - Local Error {vrt.name}: {str(e)}"
+        return {"message": f" - Local Error {vrt.name}: {str(e)}", "tiled_count": tiled_count}
     finally:
         vrt_ds = None
 
@@ -353,7 +357,21 @@ class GridDigitalCoastEngine(Engine):
                     params = [[vrt, ecoregion_prefix, bluetopo_grids, blue_topo_gdf_future, self.param_lookup] for vrt in approved_vrt_files]
                     future_tiles = self.client.map(_grid_single_vrt_s3, params)
                     tile_results = self.client.gather(future_tiles)
-                    self.print_async_results(tile_results, outputs)
+                    messages = [r["message"] for r in tile_results]
+                    total_tiled = sum(r["tiled_count"] for r in tile_results)
+                    self.print_async_results(messages, outputs)
+                    
+                    tiled_sub = get_config_item('DIGITALCOAST', 'TILED_SUBFOLDER')
+                    manifest_sub = (
+                        pathlib.Path(output_prefix) / ecoregion_stem / tiled_sub
+                        if output_prefix
+                        else pathlib.Path(ecoregion_stem) / tiled_sub
+                    )
+                    self.write_run_manifest(
+                        manifest_sub,
+                        extra_info={"tiled": total_tiled},
+                        file_type=data_type,
+                    )
                 else:
                     print(f" - No approved {data_type} VRTs found for {ecoregion_stem} in S3.")
             else:
@@ -398,7 +416,21 @@ class GridDigitalCoastEngine(Engine):
                     params = [[str(v), ecoregion, bluetopo_grids, blue_topo_gdf_future, self.param_lookup] for v in approved_vrt_files]
                     future_tiles = self.client.map(_grid_single_vrt_local, params)
                     tile_results = self.client.gather(future_tiles)
-                    self.print_async_results(tile_results, outputs)
+                    messages = [r["message"] for r in tile_results]
+                    total_tiled = sum(r["tiled_count"] for r in tile_results)
+                    self.print_async_results(messages, outputs)
+
+                    tiled_sub = get_config_item('DIGITALCOAST', 'TILED_SUBFOLDER')
+                    manifest_sub = (
+                        pathlib.Path(output_prefix) / ecoregion.stem / tiled_sub
+                        if output_prefix
+                        else pathlib.Path(ecoregion.stem) / tiled_sub
+                    )
+                    self.write_run_manifest(
+                        manifest_sub,
+                        extra_info={"tiled": total_tiled},
+                        file_type=data_type,
+                    )
                 else:
                     print(f" - No approved {data_type} VRTs found for {ecoregion.stem} locally.")
             else:

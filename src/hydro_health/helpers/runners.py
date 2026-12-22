@@ -171,8 +171,8 @@ def run_raster_vrt_engine(param_lookup: dict[str], output_prefix: str | bool) ->
 
         engine.run(output_directory, ecoregion, 'DigitalCoast', 
                    file_type='NCMP', output_prefix=output_prefix, manual_downloads=True)
-        engine.run(output_directory, ecoregion, 'DistanceToShore', 
-                   output_prefix=output_prefix, manual_downloads=True)
+        engine.run(output_directory, ecoregion, 'DigitalCoast', 
+                   file_type='shore', output_prefix=output_prefix, manual_downloads=True)
 
 
 def run_tsm_layer_engine(param_lookup: dict[dict], output_prefix: str|bool) -> None:
