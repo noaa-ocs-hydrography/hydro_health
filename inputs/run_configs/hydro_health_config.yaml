@@ -5,7 +5,7 @@ pilot_mode: false
 # resolution: [20, 100]
 steps:
 - tool: run_bluetopo_tile_engine
-  run: false
+  run: true
 - tool: run_digital_coast_engine
   run: false
 - tool: run_distance_to_shore_engine

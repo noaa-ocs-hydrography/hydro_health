@@ -38,7 +38,7 @@ def get_env_param_lookup(env: str) -> dict[str]:
             'input_directory': Param(''),
             'output_directory': Param(str(OUTPUTS)),
             'eco_regions': Param(''),
-            'drawn_polygon': Param(str(INPUTS / 'drawn_polygons.geojson')),
+            'run_size': 'small',  # 'medium', 'large'
             'env': env
         }
     else:
