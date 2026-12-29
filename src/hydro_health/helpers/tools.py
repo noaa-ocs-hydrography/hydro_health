@@ -138,8 +138,8 @@ def get_geojson_polygons(ecoregions: list[str], run_size: str = 'small') -> gpd.
     # TODO could have alternate location for each ecoregion
     run_size_lookup = {
         'small': 0.015,
-        'medium': 0.1,
-        'large': 0.2,
+        'medium': 0.5,
+        'large': 0.15,
     }
     half_size = run_size_lookup.get(run_size, run_size_lookup['small'])
     side_length = half_size * 2
