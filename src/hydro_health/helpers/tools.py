@@ -90,70 +90,79 @@ def get_config_item(parent: str, child: str=False, env_string: str=False, pilot_
             return parent_item
 
 
-def get_ecoregion_folders(param_lookup: dict[str], output_prefix: str) -> gpd.GeoDataFrame:
+def get_ecoregion_folders(param_lookup: dict[str, Any], output_prefix: str|bool) -> list[str]:
     """Obtain the intersected EcoRegion folders"""
 
     # get master_grid geopackage path
     master_grid_geopackage = INPUTS / get_config_item('SHARED', 'MASTER_GRIDS')
     ecoregion_layer = 'ENHANCED_ECOREGIONS'
-    all_ecoregions = gpd.read_file(master_grid_geopackage, layer=get_config_item('SHARED', ecoregion_layer), columns=['EcoRegion'])
-    if param_lookup['env'] == 'local':
+    all_ecoregions = gpd.read_file(
+        master_grid_geopackage,
+        layer=get_config_item("SHARED", ecoregion_layer),
+        columns=["EcoRegion"]
+    )
+    if param_lookup["env"] == "local":
         if output_prefix:
             output_folder = pathlib.Path(param_lookup['output_directory'].valueAsText) / output_prefix
         else:
             output_folder = pathlib.Path(param_lookup['output_directory'].valueAsText)
-        drawn_layer_gdf = gpd.read_file(param_lookup['drawn_polygon'].value)
-        selected_ecoregions = gpd.read_file(master_grid_geopackage, layer=get_config_item('SHARED', 'ENHANCED_ECOREGIONS'), mask=drawn_layer_gdf)
+        eco_regions = param_lookup['eco_regions'].value
+        run_size = param_lookup['run_size']
+        small_polygon_gdf = get_geojson_polygons(eco_regions, run_size)
+        selected_ecoregions = gpd.read_file(
+            master_grid_geopackage,
+            layer=get_config_item("SHARED", "ENHANCED_ECOREGIONS"),
+            mask=small_polygon_gdf,
+        )
         make_ecoregion_folders(selected_ecoregions, output_folder)
     else:
-        # get eco region from shapefile that matches drop down choices
         eco_regions = param_lookup['eco_regions'].value
         eco_regions = [region.split('-')[0] for region in eco_regions]
         selected_ecoregions = all_ecoregions[all_ecoregions['EcoRegion'].isin(eco_regions)]  # select eco_region polygons
     return list(selected_ecoregions['EcoRegion'].unique())
 
 
-def get_ecoregion_geojson(ecoregion: str, run_size: str='small') -> dict[str, Any]:
-    """Lookup function to build small square polygon GeoJSON FeatureCollection for local run"""
+def get_geojson_polygons(ecoregions: list[str], run_size: str = 'small') -> gpd.GeoDataFrame:
+    """Build a GeoDataFrame of square polygons for the requested EcoRegions."""
 
     # Format: (center_lon, center_lat)
     ecoregion_lookup = {
         "ER_1": (-97.15, 27.80),   # Texas Gulf Coast (near Corpus Christi / Mustang Island)
         "ER_2": (-91.45, 29.35),   # Northern Gulf Coast (Louisiana coast)
-        "ER_3": (-87.05, 30.50),   # Florida panhandle ER_3 test point (Florida Panhandle / Pensacola Bay)
+        "ER_3": (-87.05, 30.50),   # Florida panhandle (Pensacola Bay)
         "ER_4": (-80.75, 28.40),   # Atlantic Florida Coast (near Cape Canaveral / Cocoa Beach)
         "ER_5": (-79.75, 32.80),   # Southeast Atlantic Coast (near Charleston, SC)
         "ER_6": (-70.00, 41.65),   # Northeast / New England Coast (Cape Cod, MA)
     }
 
-    if ecoregion not in ecoregion_lookup:
-        raise ValueError(f"Unknown ecoregion '{ecoregion}'. Choose from: {list(ecoregion_lookup.keys())}")
-        
-    lon, lat = ecoregion_lookup[ecoregion]
-
     # TODO could have alternate location for each ecoregion
     run_size_lookup = {
         'small': 0.015,
         'medium': 0.1,
-        'large': 0.2
+        'large': 0.2,
     }
     half_size = run_size_lookup.get(run_size, run_size_lookup['small'])
-    minx, maxx = lon - half_size, lon + half_size
-    miny, maxy = lat - half_size, lat + half_size
-    
-    coords = [[[minx, miny], [minx, maxy], [maxx, maxy], [maxx, miny], [minx, miny]]]
-    
-    er_id = int(ecoregion.split("_")[1])
     side_length = half_size * 2
-    
-    return {
-        "type": "FeatureCollection",
-        "features": [{
+
+    features = []
+    for ecoregion in ecoregions:
+        if ecoregion not in ecoregion_lookup:
+            raise ValueError(
+                f"Unknown ecoregion '{ecoregion}'. Choose from: {list(ecoregion_lookup.keys())}"
+            )
+
+        lon, lat = ecoregion_lookup[ecoregion]
+        minx, maxx = lon - half_size, lon + half_size
+        miny, maxy = lat - half_size, lat + half_size
+        coords = [[[minx, miny], [minx, maxy], [maxx, maxy], [maxx, miny], [minx, miny]]]
+        er_id = int(ecoregion.split("_")[1])
+
+        features.append({
             "type": "Feature",
             "id": er_id,
             "geometry": {
                 "type": "Polygon",
-                "coordinates": coords
+                "coordinates": coords,
             },
             "properties": {
                 "OBJECTID": er_id,
@@ -163,10 +172,16 @@ def get_ecoregion_geojson(ecoregion: str, run_size: str='small') -> dict[str, An
                 "DoubleValue": None,
                 "DateTime": None,
                 "Shape_Length": round(4 * side_length, 6),
-                "Shape_Area": round(side_length ** 2, 6)
-            }
-        }]
+                "Shape_Area": round(side_length ** 2, 6),
+            },
+        })
+
+    combined_geojson = {
+        "type": "FeatureCollection",
+        "features": features,
     }
+
+    return gpd.GeoDataFrame.from_features(combined_geojson, crs="EPSG:4326")
 
 
 def get_ecoregion_tiles(param_lookup: dict[str]) -> gpd.GeoDataFrame:
@@ -182,16 +197,7 @@ def get_ecoregion_tiles(param_lookup: dict[str]) -> gpd.GeoDataFrame:
         # local runs use small predefined geojson polygons
         eco_regions = param_lookup['eco_regions'].value
         run_size = param_lookup['run_size']
-        local_run_features = []
-        for ecoregion in eco_regions:
-            local_run_features.extend(get_ecoregion_geojson(ecoregion, run_size)["features"])
-
-        combined_geojson = {
-            "type": "FeatureCollection",
-            "features": local_run_features
-        }
-
-        small_polygon_gdf = gpd.GeoDataFrame.from_features(combined_geojson, crs="EPSG:4326")
+        small_polygon_gdf = get_geojson_polygons(eco_regions, run_size)
         selected_ecoregions = gpd.read_file(
             master_grid_geopackage,
             layer=get_config_item('SHARED', ecoregion_layer),

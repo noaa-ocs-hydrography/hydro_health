@@ -159,7 +159,7 @@ def run_ml_raster_export_engine(param_lookup: dict[dict], output_prefix: str|boo
     processor = MLRasterExportEngine(param_lookup, output_prefix)
     processor.run()
 
-def run_raster_vrt_engine(param_lookup: dict[str], output_prefix: str | bool) -> None:
+def run_raster_vrt_engine(param_lookup: dict[str], output_prefix: str|bool) -> None:
     """Entry point for building VRT files for BlueTopo and Digital Coast data"""
     
     engine = RasterVRTEngine(param_lookup)

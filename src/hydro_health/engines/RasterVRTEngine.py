@@ -581,14 +581,7 @@ class RasterVRTEngine(Engine):
                 output_prefix=output_prefix,
             )
 
-        if output_prefix == 'low_res':
-            current_res = self.param_lookup.get('res') or self.param_lookup.get('resolution', '')
-            beginning_prefix = f'{output_prefix}/{current_res}m' if current_res else output_prefix
-        elif output_prefix:
-            beginning_prefix = output_prefix
-        else:
-            beginning_prefix = ''
-
+        beginning_prefix = output_prefix if output_prefix else ''
         manifest_subfolder = get_config_item(data_type.upper(), 'SUBFOLDER')
         base_root = pathlib.Path() if self.param_lookup['env'] == 'aws' else pathlib.Path(output_folder)
 
