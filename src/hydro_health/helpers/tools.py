@@ -131,6 +131,7 @@ def get_ecoregion_geojson(ecoregion: str, run_size: str='small') -> dict[str, An
         
     lon, lat = ecoregion_lookup[ecoregion]
 
+    # TODO could have alternate location for each ecoregion
     run_size_lookup = {
         'small': 0.015,
         'medium': 0.1,
