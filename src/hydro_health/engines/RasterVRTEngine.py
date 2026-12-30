@@ -1,6 +1,7 @@
 import pathlib
 import shutil
 import tempfile
+import time
 from collections import defaultdict
 
 import boto3
@@ -167,7 +168,13 @@ class RasterVRTEngine(Engine):
                     VRTNodata=nodata
                 )
 
-            vrt_ds = gdal.BuildVRT(str(vrt_filename), tifs, options=vrt_options)
+            # Added retries for race condition with DigitalCoast
+            vrt_ds = None
+            for _ in range(3):
+                vrt_ds = gdal.BuildVRT(str(vrt_filename), tifs, options=vrt_options)
+                if vrt_ds is not None:
+                    break
+                time.sleep(2)
             if vrt_ds is not None:
                 try:
                     # Distance-to-shore rasters are masked to water-only and can be sparse;
@@ -525,21 +532,28 @@ class RasterVRTEngine(Engine):
         else:
             provider_folders = [f for f in outputs.glob('*') if f.is_dir() and 'unused_providers' not in f.name]
             for provider_path in provider_folders:
-                if file_type == 'shore':
-                    raw_geotiffs = provider_path.rglob('distance_to_shore/*.tif*')
-                    geotiffs = [
-                        g for g in raw_geotiffs
-                        if not g.name.startswith('mask_')
-                        and 'original' not in g.parts
-                        and g.suffix.lower() in ('.tif', '.tiff')
-                    ]
-                else:
-                    raw_geotiffs = provider_path.rglob(self.glob_lookup[file_type])
-                    geotiffs = [
-                        g for g in raw_geotiffs
-                        if not g.name.startswith('mask_')
-                        and not any(d in g.parts for d in ('distance_to_shore', 'original'))
-                    ]
+                geotiffs = []
+                # Noticed a race condition where DigitalCoast provider datasets had not finished downloading
+                # Added retries and sleep
+                for _ in range(3):
+                    if file_type == 'shore':
+                        raw_geotiffs = provider_path.rglob('distance_to_shore/*.tif*')
+                        geotiffs = [
+                            g for g in raw_geotiffs
+                            if not g.name.startswith('mask_')
+                            and 'original' not in g.parts
+                            and g.suffix.lower() in ('.tif', '.tiff')
+                        ]
+                    else:
+                        raw_geotiffs = provider_path.rglob(self.glob_lookup[file_type])
+                        geotiffs = [
+                            g for g in raw_geotiffs
+                            if not g.name.startswith('mask_')
+                            and not any(d in g.parts for d in ('distance_to_shore', 'original'))
+                        ]
+                    if geotiffs or file_type == 'shore':
+                        break
+                    time.sleep(2)
 
                 if not geotiffs:
                     continue
