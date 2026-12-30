@@ -73,4 +73,4 @@ TSM:
   DATA_PATH: original_data_files/tsm_data/nc_files
   MEAN_RASTER_PATH: original_data_files/tsm_data/tsm_rasters/mean_rasters
   SUBFOLDER: original_data_files/tsm_data
-  YEAR_PAIR_RASTER_PATH: model_variables/Prediction/pre_processed/TSM_year_pair_rasters
+  YEAR_PAIR_RASTER_PATH: original_data_files/tsm_data/TSM_year_pair_rasters
