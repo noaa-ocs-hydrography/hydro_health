@@ -24,6 +24,7 @@ def _set_gdal_s3_options() -> None:
     gdal.SetConfigOption('VSI_CACHE_SIZE', '25000000')  # 25 MB RAM cache pool per thread
     gdal.SetConfigOption('GDAL_HTTP_MERGE_CONSECUTIVE_RANGES', 'YES')
     gdal.SetConfigOption('GDAL_HTTP_MULTIPLEX', 'YES')
+    gdal.SetConfigOption('GDAL_PAM_ENABLED', 'NO')  # Prevents writing .aux.xml to /vsis3/
 
 
 def _read_geotiff_metadata(raw_prefix: str) -> dict:
@@ -141,7 +142,7 @@ class RasterVRTEngine(Engine):
             if not tifs:
                 continue
 
-            if data_type == 'DistanceToShore':
+            if file_type == 'shore' and data_type != 'BlueTopo':
                 vrt_filename = outputs / f'mosaic_{bin_key}_DTS.vrt'
             else:
                 vrt_filename = outputs / f'mosaic_{file_type}_{bin_key}.vrt'
@@ -158,13 +159,6 @@ class RasterVRTEngine(Engine):
                     srcNodata=nodata,
                     VRTNodata=nodata
                 )
-            elif data_type in ['DigitalCoast', 'Digital_Coast_Manual_Downloads', 'DistanceToShore']:
-                vrt_options = gdal.BuildVRTOptions(
-                    resampleAlg='near',
-                    allowProjectionDifference=True,
-                    srcNodata=nodata,
-                    VRTNodata=nodata
-                )
             else:
                 vrt_options = gdal.BuildVRTOptions(
                     resampleAlg='near',
@@ -176,9 +170,9 @@ class RasterVRTEngine(Engine):
             vrt_ds = gdal.BuildVRT(str(vrt_filename), tifs, options=vrt_options)
             if vrt_ds is not None:
                 try:
-                    # DistanceToShore rasters are masked to water-only and can be sparse;
+                    # Distance-to-shore rasters are masked to water-only and can be sparse;
                     # compute exact stats directly
-                    approx_ok = (data_type != 'DistanceToShore')
+                    approx_ok = (file_type != 'shore')
                     vrt_ds.GetRasterBand(1).ComputeStatistics(approx_ok)
                 except RuntimeError:
                     try:
@@ -393,6 +387,169 @@ class RasterVRTEngine(Engine):
 
         return output_geotiffs
 
+    def run_vrt_s3(
+        self,
+        ecoregion: str,
+        data_type: str,
+        file_type: str,
+        output_prefix: str = "",
+        manual_downloads: bool = False,
+    ) -> list[str]:
+        """Build VRT files from GeoTIFFs stored in S3."""
+
+        created_vrts = []
+        _set_gdal_s3_options()
+        self.setup_dask(self.param_lookup['env'])
+        local_tmp_path = pathlib.Path.home() / "local_tmp_dir"
+        local_tmp_path.mkdir(parents=True, exist_ok=True)
+        gdal.SetConfigOption('CPL_TMPDIR', str(local_tmp_path))
+
+        s3_files = s3fs.S3FileSystem()
+        bucket = get_config_item('SHARED', 'OUTPUT_BUCKET')
+        subfolder = get_config_item(data_type.upper(), 'SUBFOLDER')
+
+        prefix_segment = f"{output_prefix}/" if output_prefix else ""
+        base_s3 = f"s3://{bucket}/{prefix_segment}{ecoregion}/{subfolder}/{data_type}"
+        s3_output_path = f"{prefix_segment}{ecoregion}/{subfolder}/{data_type}"
+
+        if data_type == 'BlueTopo':
+            raw_geotiffs = s3_files.glob(f"{base_s3}/**/{self.glob_lookup[file_type]}")
+
+            # Case-insensitive exclusion filter for non-elevation rasters
+            if file_type == 'elevation':
+                geotiffs = [
+                    gt for gt in raw_geotiffs
+                    if not any(pattern in gt.lower() for pattern in [
+                        '_unc',
+                        '_slope',
+                        '_iss',
+                        '_survey_end_date',
+                        'decay'])
+                ]
+            else:
+                geotiffs = raw_geotiffs
+
+            if geotiffs:
+                output_geotiffs = self.get_s3_bluetopo_geotiffs(geotiffs)
+                with tempfile.TemporaryDirectory(dir=local_tmp_path) as td:
+                    created_vrts.extend(
+                        self.build_output_vrts(
+                            pathlib.Path(td),
+                            output_geotiffs,
+                            data_type,
+                            file_type=file_type,
+                            s3_output_path=s3_output_path,
+                        )
+                    )
+        else:
+            providers_to_process = [(folder, data_type, s3_output_path) for folder in s3_files.glob(f"{base_s3}/*")]
+            if manual_downloads:
+                manual_data_type = 'Digital_Coast_Manual_Downloads'
+                manual_base_s3 = f"s3://{bucket}/{prefix_segment}{ecoregion}/{subfolder}/{manual_data_type}"
+                manual_s3_output_path = f"{prefix_segment}{ecoregion}/{subfolder}/{manual_data_type}"
+
+                manual_folders = s3_files.glob(f"{manual_base_s3}/*")
+                providers_to_process.extend([(folder, manual_data_type, manual_s3_output_path) for folder in manual_folders])
+
+            for provider_path, current_datatype, current_out_path in providers_to_process:
+                print(f'running: {provider_path}')
+                if file_type == 'shore':
+                    raw_geotiffs = s3_files.glob(f"{provider_path}/**/distance_to_shore/*.tif*")
+                    geotiffs = [
+                        gt for gt in raw_geotiffs
+                        if '/original/' not in gt and gt.lower().endswith(('.tif', '.tiff'))
+                    ]
+                else:
+                    raw_geotiffs = s3_files.glob(f"{provider_path}/**/{self.glob_lookup[file_type]}")
+                    geotiffs = [
+                        gt for gt in raw_geotiffs
+                        if '/original/' not in gt and '/distance_to_shore/' not in gt
+                    ]
+
+                if not geotiffs:
+                    continue
+
+                output_geotiffs = self.get_s3_digitalcoast_geotiffs(geotiffs)
+
+                with tempfile.TemporaryDirectory(dir=local_tmp_path) as td:
+                    created_vrts.extend(
+                        self.build_output_vrts(
+                            pathlib.Path(td),
+                            output_geotiffs,
+                            current_datatype,
+                            file_type=file_type,
+                            s3_output_path=current_out_path,
+                        )
+                    )
+
+        shutil.rmtree(local_tmp_path, ignore_errors=True)
+        self.close_dask()
+        return created_vrts
+
+    def run_vrt_local(
+        self,
+        output_folder: str,
+        ecoregion: str,
+        data_type: str,
+        file_type: str,
+        output_prefix: str = "",
+    ) -> list[str]:
+        """Build VRT files from GeoTIFFs stored locally."""
+
+        created_vrts = []
+        subfolder = get_config_item(data_type.upper(), 'SUBFOLDER')
+
+        if output_prefix:
+            outputs = pathlib.Path(output_folder) / output_prefix / ecoregion / subfolder / data_type
+        else:
+            outputs = pathlib.Path(output_folder) / ecoregion / subfolder / data_type
+
+        outputs.mkdir(parents=True, exist_ok=True)
+
+        if data_type == 'BlueTopo':
+            raw_geotiffs = list(outputs.rglob(self.glob_lookup[file_type]))
+
+            if file_type == 'elevation':
+                geotiffs = [
+                    g for g in raw_geotiffs
+                    if not any(x in g.name.lower() for x in ['_unc', '_slope', 'decay', 'iss'])
+                ]
+            else:
+                geotiffs = raw_geotiffs
+
+            if geotiffs:
+                output_geotiffs = self.get_local_bluetopo_geotiffs(geotiffs)
+                created_vrts.extend(
+                    self.build_output_vrts(outputs, output_geotiffs, data_type, file_type=file_type)
+                )
+        else:
+            provider_folders = [f for f in outputs.glob('*') if f.is_dir() and 'unused_providers' not in f.name]
+            for provider_path in provider_folders:
+                if file_type == 'shore':
+                    raw_geotiffs = provider_path.rglob('distance_to_shore/*.tif*')
+                    geotiffs = [
+                        g for g in raw_geotiffs
+                        if not g.name.startswith('mask_')
+                        and 'original' not in g.parts
+                        and g.suffix.lower() in ('.tif', '.tiff')
+                    ]
+                else:
+                    raw_geotiffs = provider_path.rglob(self.glob_lookup[file_type])
+                    geotiffs = [
+                        g for g in raw_geotiffs
+                        if not g.name.startswith('mask_')
+                        and not any(d in g.parts for d in ('distance_to_shore', 'original'))
+                    ]
+
+                if not geotiffs:
+                    continue
+                output_geotiffs = self.get_local_digitalcoast_geotiffs(geotiffs)
+                created_vrts.extend(
+                    self.build_output_vrts(outputs, output_geotiffs, data_type, file_type=file_type)
+                )
+
+        return created_vrts
+
     def run(
         self,
         output_folder: str,
@@ -404,152 +561,25 @@ class RasterVRTEngine(Engine):
     ) -> None:
         """Main method for running VRT Engine locally or in AWS."""
 
-        if data_type != 'DistanceToShore' and not file_type:
+        if not file_type:
             raise ValueError(f"file_type is required when data_type is '{data_type}'")
 
-        base_folder_type = 'DigitalCoast' if data_type == 'DistanceToShore' else data_type
-        created_vrts = []
-
         if self.param_lookup['env'] == 'aws':
-            _set_gdal_s3_options()
-            self.setup_dask(self.param_lookup['env'])
-            local_tmp_path = pathlib.Path.home() / "local_tmp_dir"
-            local_tmp_path.mkdir(parents=True, exist_ok=True)
-            gdal.SetConfigOption('CPL_TMPDIR', str(local_tmp_path))
-
-            s3_files = s3fs.S3FileSystem()
-            bucket = get_config_item('SHARED', 'OUTPUT_BUCKET')
-            subfolder = get_config_item(base_folder_type.upper(), 'SUBFOLDER')
-
-            prefix_segment = f"{output_prefix}/" if output_prefix else ""
-            base_s3 = f"s3://{bucket}/{prefix_segment}{ecoregion}/{subfolder}/{base_folder_type}"
-            s3_output_path = f"{prefix_segment}{ecoregion}/{subfolder}/{base_folder_type}"
-
-            if data_type == 'BlueTopo':
-                raw_geotiffs = s3_files.glob(f"{base_s3}/**/{self.glob_lookup[file_type]}")
-
-                # Case-insensitive exclusion filter for non-elevation rasters
-                if file_type == 'elevation':
-                    geotiffs = [
-                        gt for gt in raw_geotiffs
-                        if not any(pattern in gt.lower() for pattern in [
-                            '_unc',
-                            '_slope',
-                            '_iss',
-                            '_survey_end_date',
-                            'decay'])
-                    ]
-                else:
-                    geotiffs = raw_geotiffs
-
-                if geotiffs:
-                    output_geotiffs = self.get_s3_bluetopo_geotiffs(geotiffs)
-                    with tempfile.TemporaryDirectory(dir=local_tmp_path) as td:
-                        created_vrts.extend(
-                            self.build_output_vrts(
-                                pathlib.Path(td),
-                                output_geotiffs,
-                                data_type,
-                                file_type=file_type,
-                                s3_output_path=s3_output_path,
-                            )
-                        )
-            else:
-                providers_to_process = [(folder, base_folder_type, s3_output_path) for folder in s3_files.glob(f"{base_s3}/*")]
-                if manual_downloads:
-                    manual_data_type = 'Digital_Coast_Manual_Downloads'
-                    manual_base_s3 = f"s3://{bucket}/{prefix_segment}{ecoregion}/{subfolder}/{manual_data_type}"
-                    manual_s3_output_path = f"{prefix_segment}{ecoregion}/{subfolder}/{manual_data_type}"
-
-                    manual_folders = s3_files.glob(f"{manual_base_s3}/*")
-                    providers_to_process.extend([(folder, manual_data_type, manual_s3_output_path) for folder in manual_folders])
-
-                for provider_path, current_datatype, current_out_path in providers_to_process:
-                    print(f'running: {provider_path}')
-                    if data_type == 'DistanceToShore':
-                        raw_geotiffs = s3_files.glob(f"{provider_path}/**/distance_to_shore/*.tif*")
-                        geotiffs = [
-                            gt for gt in raw_geotiffs
-                            if '/original/' not in gt and gt.lower().endswith(('.tif', '.tiff'))
-                        ]
-                    else:
-                        raw_geotiffs = s3_files.glob(f"{provider_path}/**/{self.glob_lookup[file_type]}")
-                        geotiffs = [
-                            gt for gt in raw_geotiffs
-                            if '/original/' not in gt and '/distance_to_shore/' not in gt
-                        ]
-
-                    if not geotiffs:
-                        continue
-
-                    vrt_data_type = 'DistanceToShore' if data_type == 'DistanceToShore' else current_datatype
-                    output_geotiffs = self.get_s3_digitalcoast_geotiffs(geotiffs)
-
-                    with tempfile.TemporaryDirectory(dir=local_tmp_path) as td:
-                        created_vrts.extend(
-                            self.build_output_vrts(
-                                pathlib.Path(td),
-                                output_geotiffs,
-                                vrt_data_type,
-                                file_type=file_type,
-                                s3_output_path=current_out_path,
-                            )
-                        )
-
-            shutil.rmtree(local_tmp_path, ignore_errors=True)
-            self.close_dask()
-
+            created_vrts = self.run_vrt_s3(
+                ecoregion,
+                data_type,
+                file_type,
+                output_prefix=output_prefix,
+                manual_downloads=manual_downloads,
+            )
         else:
-            subfolder = get_config_item(base_folder_type.upper(), 'SUBFOLDER')
-
-            if output_prefix:
-                outputs = pathlib.Path(output_folder) / output_prefix / ecoregion / subfolder / base_folder_type
-            else:
-                outputs = pathlib.Path(output_folder) / ecoregion / subfolder / base_folder_type
-
-            outputs.mkdir(parents=True, exist_ok=True)
-
-            if data_type == 'BlueTopo':
-                raw_geotiffs = list(outputs.rglob(self.glob_lookup[file_type]))
-
-                if file_type == 'elevation':
-                    geotiffs = [
-                        g for g in raw_geotiffs
-                        if not any(x in g.name.lower() for x in ['_unc', '_slope', 'decay', 'iss'])
-                    ]
-                else:
-                    geotiffs = raw_geotiffs
-
-                if geotiffs:
-                    output_geotiffs = self.get_local_bluetopo_geotiffs(geotiffs)
-                    created_vrts.extend(
-                        self.build_output_vrts(outputs, output_geotiffs, data_type, file_type=file_type)
-                    )
-            else:
-                provider_folders = [f for f in outputs.glob('*') if f.is_dir() and 'unused_providers' not in f.name]
-                for provider_path in provider_folders:
-                    if data_type == 'DistanceToShore':
-                        raw_geotiffs = provider_path.rglob('distance_to_shore/*.tif*')
-                        geotiffs = [
-                            g for g in raw_geotiffs
-                            if not g.name.startswith('mask_')
-                            and 'original' not in g.parts
-                            and g.suffix.lower() in ('.tif', '.tiff')
-                        ]
-                    else:
-                        raw_geotiffs = provider_path.rglob(self.glob_lookup[file_type])
-                        geotiffs = [
-                            g for g in raw_geotiffs
-                            if not g.name.startswith('mask_')
-                            and not any(d in g.parts for d in ('distance_to_shore', 'original'))
-                        ]
-
-                    if not geotiffs:
-                        continue
-                    output_geotiffs = self.get_local_digitalcoast_geotiffs(geotiffs)
-                    created_vrts.extend(
-                        self.build_output_vrts(outputs, output_geotiffs, data_type, file_type=file_type)
-                    )
+            created_vrts = self.run_vrt_local(
+                output_folder,
+                ecoregion,
+                data_type,
+                file_type,
+                output_prefix=output_prefix,
+            )
 
         if output_prefix == 'low_res':
             current_res = self.param_lookup.get('res') or self.param_lookup.get('resolution', '')
@@ -559,8 +589,7 @@ class RasterVRTEngine(Engine):
         else:
             beginning_prefix = ''
 
-        manifest_folder_type = 'BlueTopo' if data_type in ('BlueTopo', 'DistanceToShore') else 'DigitalCoast'
-        manifest_subfolder = get_config_item(manifest_folder_type.upper(), 'SUBFOLDER')
+        manifest_subfolder = get_config_item(data_type.upper(), 'SUBFOLDER')
         base_root = pathlib.Path() if self.param_lookup['env'] == 'aws' else pathlib.Path(output_folder)
 
         manifest_path = (
@@ -568,14 +597,14 @@ class RasterVRTEngine(Engine):
             / beginning_prefix
             / ecoregion
             / manifest_subfolder
-            / manifest_folder_type
+            / data_type
         )
 
         self.write_run_manifest(
             manifest_path,
             {
                 'data_type': data_type,
-                'file_type': file_type or 'distance_to_shore',
+                'file_type': file_type,
                 'vrts_created': len(created_vrts),
                 'vrt_files': created_vrts,
             },
