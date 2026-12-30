@@ -89,5 +89,5 @@ engine = BlueTopoEngine(param_lookup=param_lookup)
 engine.run(
     tile_gdf=boundaries_gdf,
     output_prefix="regional_model",
-    resolution=[8],
+    resolution=8
 )
