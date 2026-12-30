@@ -34,7 +34,7 @@ def _process_tile(param_inputs: list) -> str:
     Dispatches processing through the unified BlueTopoEngine.
     """
 
-    param_lookup, tile_id, ecoregion_id, output_prefix, target_res = param_inputs
+    param_lookup, tile_id, ecoregion_id, output_prefix, resolution = param_inputs
     engine = BlueTopoEngine(param_lookup)
 
     # Use TemporaryDirectory for AWS/S3 mode, otherwise nullcontext for local mode
@@ -44,14 +44,14 @@ def _process_tile(param_inputs: list) -> str:
         temp_path = pathlib.Path(temp_dir) if temp_dir else None
 
         tiff_file_path = engine.download_nbs_tile(
-            tile_id, ecoregion_id, output_prefix, target_res, temp_folder=temp_path
+            tile_id, ecoregion_id, output_prefix, temp_folder=temp_path
         )
         if not tiff_file_path:
             msg = f"[{tile_id}] Skipped (Source tile download or resolution failed)."
             print(msg)
             return msg
 
-        engine.resample_and_reproject(tiff_file_path, target_res)
+        engine.resample_and_reproject(tiff_file_path, resolution)
         engine.create_survey_end_date_tiff(tiff_file_path)
         engine.create_catzoc_all(tiff_file_path, increased_scale=True)
         engine.create_catzoc_latest(tiff_file_path, increased_scale=True)
@@ -110,7 +110,6 @@ class BlueTopoEngine(Engine):
         tile_id: str,
         ecoregion_id: str,
         output_prefix: str | bool,
-        target_res: int,
         temp_folder: pathlib.Path | None = None
     ) -> pathlib.Path | None:
         """
@@ -122,14 +121,8 @@ class BlueTopoEngine(Engine):
         output_tile_path = None
         output_folder = self.param_lookup['output_directory'].valueAsText
 
-        base_dest_dir = temp_folder if self.param_lookup['env'] == 'aws' and temp_folder else pathlib.Path(output_folder)
-
-        if output_prefix == 'low_res':
-            beginning_prefix = base_dest_dir / output_prefix / f'{target_res}m'
-        elif output_prefix:
-            beginning_prefix = base_dest_dir / output_prefix
-        else:
-            beginning_prefix = base_dest_dir
+        local_output_dir = temp_folder if self.param_lookup['env'] == 'aws' and temp_folder else pathlib.Path(output_folder)
+        beginning_prefix = local_output_dir / output_prefix if output_prefix else local_output_dir
 
         found_files = False
         newest_date = None
@@ -489,7 +482,10 @@ class BlueTopoEngine(Engine):
             temp_slope_path.rename(slope_file_path)
 
     def set_ground_to_nodata(self, tiff_file_path: pathlib.Path) -> None:
-        """Set positive elevation values to nodata (-9999) using memory-safe windowed processing."""
+        """
+        Set positive elevation values to nodata (-9999) using memory-safe windowed processing.
+        NOT USED
+        """
 
         no_data = -9999
         with rasterio.open(tiff_file_path, "r+") as src:
@@ -606,7 +602,7 @@ class BlueTopoEngine(Engine):
 
         all_ecoregions = self.param_lookup['eco_regions'].value
 
-        if self.param_lookup['env'] == 'aws':
+        if self.param_lookup['env'] == 'aws':  # TODO why did I set AWS to 1:1
             self.setup_dask(self.param_lookup['env'], n_workers=1, threads_per_worker=1)
         else:
             self.setup_dask(self.param_lookup['env'])
@@ -614,45 +610,39 @@ class BlueTopoEngine(Engine):
         tile_col = next((c for c in tile_gdf.columns if str(c).lower() in ['tile', 'tile_id', 'name', 'id', 'bluetopo']), tile_gdf.columns[0])
         er_col = 'EcoRegion' if 'EcoRegion' in tile_gdf.columns else tile_gdf.columns[1]
 
-        for current_res in resolution:
-            print(f"- Processing resolution {current_res}m")
+        # TODO run engine separately for each resolution
+        print(f"- Processing resolution {resolution}m")
 
-            if not self.skip_tiling:
-                param_inputs = []
-                for _, row in tile_gdf.iterrows():
-                    if pd.isna(row.get(er_col)):
-                        continue
+        if not self.skip_tiling:
+            param_inputs = []
+            for _, row in tile_gdf.iterrows():
+                if pd.isna(row.get(er_col)):
+                    continue
 
-                    ecoregion_id = row[er_col]
-                    if all_ecoregions and ecoregion_id not in all_ecoregions:
-                        continue
+                ecoregion_id = row[er_col]
+                if all_ecoregions and ecoregion_id not in all_ecoregions:
+                    continue
 
-                    raw_id = str(row[tile_col]).strip()
-                    clean_id = raw_id.upper().replace('BLUETOPO_', '').replace('BLUETOPO', '')
-                    match = re.search(r'(B[A-Z0-9]{7})', clean_id)
-                    if not match:
-                        continue
+                raw_id = str(row[tile_col]).strip()
+                clean_id = raw_id.upper().replace('BLUETOPO_', '').replace('BLUETOPO', '')
+                match = re.search(r'(B[A-Z0-9]{7})', clean_id)
+                if not match:
+                    continue
 
-                    tile_id = match.group(1)
-                    param_inputs.append([self.param_lookup, tile_id, ecoregion_id, output_prefix, current_res])
+                tile_id = match.group(1)
+                param_inputs.append([self.param_lookup, tile_id, ecoregion_id, output_prefix, resolution])
 
-                if param_inputs:
-                    future_tiles = self.client.map(_process_tile, param_inputs)
-                    tile_results = self.client.gather(future_tiles)
-                    self.print_async_results(tile_results, self.param_lookup['output_directory'].valueAsText)
+            if param_inputs:
+                future_tiles = self.client.map(_process_tile, param_inputs)
+                tile_results = self.client.gather(future_tiles)
+                self.print_async_results(tile_results, self.param_lookup['output_directory'].valueAsText)
 
-                for ecoregion in all_ecoregions:
-                    if output_prefix == 'low_res':
-                        beginning_prefix = f'{output_prefix}/{current_res}m'
-                    elif output_prefix:
-                        beginning_prefix = output_prefix
-                    else:
-                        beginning_prefix = ''
-
-                    manifest_path = pathlib.Path(beginning_prefix) / ecoregion / get_config_item('BLUETOPO', 'SUBFOLDER') / 'BlueTopo'
-                    # TODO number of tiles might be lower if missing from BlueTopo bucket
-                    # should keep track during run or read # from S3
-                    self.write_run_manifest(manifest_path, {'tiles': len(param_inputs)})
+            for ecoregion in all_ecoregions:
+                beginning_prefix = output_prefix if output_prefix else ''
+                manifest_path = pathlib.Path(beginning_prefix) / ecoregion / get_config_item('BLUETOPO', 'SUBFOLDER') / 'BlueTopo'
+                # TODO number of tiles might be lower if missing from BlueTopo bucket
+                # should keep track during run or read # from S3
+                self.write_run_manifest(manifest_path, {'tiles': len(param_inputs)})
 
         self.close_dask()
 

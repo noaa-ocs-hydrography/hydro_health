@@ -38,7 +38,7 @@ def get_env_param_lookup(env: str) -> dict[str]:
             'input_directory': Param(''),
             'output_directory': Param(str(OUTPUTS)),
             'eco_regions': Param(''),
-            'drawn_polygon': Param(str(INPUTS / 'drawn_polygons.geojson')),
+            'run_size': 'small',  # 'medium', 'large', 'random'
             'env': env
         }
     else:
@@ -70,7 +70,7 @@ def run_hydro_health(config_name: str) -> None:
 
         pilot_mode = config.get('pilot_mode', False)
         output_prefix = config.get('output_prefix', False)
-        resolution = config.get('resolution', [8])
+        resolution = config.get('resolution', 8)
 
         # load ecoregions from config for remote run
         param_lookup['eco_regions'].value = config['ecoregions']

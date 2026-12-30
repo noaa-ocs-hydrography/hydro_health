@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import geopandas as gpd
 import rasterio
+from osgeo import gdal
 
 HYDRO_HEALTH_MODULE = pathlib.Path(__file__).parents[3] / 'src'
 sys.path.append(str(HYDRO_HEALTH_MODULE))
@@ -52,7 +53,7 @@ def create_mock_raster_and_xml(folder: pathlib.Path, stem: str = "tile") -> path
     # Band 1: Elevation, Band 2: Uncertainty, Band 3: Contributor ID
     # Initialize with -9999 (nodata)
     data = np.full((3, 64, 64), -9999.0, dtype=np.float32)
-    
+
     # Populate top-left test pixels for assertions
     data[0, 0, 0] = -10.0
     data[0, 0, 1] = 5.0
@@ -187,7 +188,6 @@ def test_download_nbs_tile_standard(victim, tmp_path):
             tile_id="B1234567",
             ecoregion_id="ER1",
             output_prefix=False,
-            target_res=8,
             temp_folder=tmp_path
         )
 
@@ -197,8 +197,8 @@ def test_download_nbs_tile_standard(victim, tmp_path):
         assert "ER1" in str(result)
 
 
-def test_download_nbs_tile_low_res(victim, tmp_path):
-    """Test resolution subfolder mapping when output_prefix is 'low_res'."""
+def test_download_nbs_tile_with_output_prefix(victim, tmp_path):
+    """Test output_prefix is included in the download path when provided."""
     mock_bucket = MagicMock()
     mock_obj_tiff = MagicMock(key="BlueTopo/B1234567/tile.tiff")
     mock_bucket.objects.filter.return_value = [mock_obj_tiff]
@@ -210,13 +210,12 @@ def test_download_nbs_tile_low_res(victim, tmp_path):
         result = victim.download_nbs_tile(
             tile_id="B1234567",
             ecoregion_id="ER1",
-            output_prefix='low_res',
-            target_res=16,
+            output_prefix='test_prefix',
             temp_folder=tmp_path
         )
 
-        assert "low_res" in str(result)
-        assert "16m" in str(result)
+        assert "test_prefix" in str(result)
+        assert "ER1" in str(result)
 
 
 def test_download_nbs_tile_not_found(victim, tmp_path):
@@ -229,7 +228,6 @@ def test_download_nbs_tile_not_found(victim, tmp_path):
             tile_id="B9999999",
             ecoregion_id="ER1",
             output_prefix=False,
-            target_res=8,
             temp_folder=tmp_path
         )
         assert result is None
@@ -241,17 +239,32 @@ def test_download_nbs_tile_not_found(victim, tmp_path):
 # Resampling and Reprojection
 # =====================================================================
 
-def test_resample_and_reproject_skipped_matching_res(victim):
-    """Verify resampling is bypassed when tile is already within 0.1m of target resolution."""
-    fake_tiff = pathlib.Path("/tmp/tile.tiff")
+def test_resample_and_reproject_matching_res_uses_nearest(victim, tmp_path):
+    """Verify matching resolution still warps using NearestNeighbor to snap grid and standardize NoData."""
+    fake_tiff = tmp_path / "tile.tiff"
+    fake_tiff.write_text("orig")
+
     mock_ds = MagicMock()
     mock_ds.GetGeoTransform.return_value = (0, 8.05, 0, 0, 0, -8.05)
 
+    def fake_translate(dest, src, **kwargs):
+        pathlib.Path(dest).write_text("translated")
+
+    def fake_warp(dest, src, **kwargs):
+        pathlib.Path(dest).write_text("warped")
+
     with patch('osgeo.gdal.Open', return_value=mock_ds), \
-         patch('osgeo.gdal.Warp') as mock_warp:
+         patch('osgeo.gdal.Translate', side_effect=fake_translate), \
+         patch('osgeo.gdal.Warp', side_effect=fake_warp) as mock_warp, \
+         patch('osgeo.gdal.WarpOptions') as mock_warp_opts, \
+         patch('osgeo.gdal.BuildVRT'):
 
         victim.resample_and_reproject(fake_tiff, target_res=8)
-        mock_warp.assert_not_called()
+
+        assert mock_warp.call_count == 2
+        # Both B1/2 and B3 should use NearestNeighbour when already within 0.1m of target_res
+        for call in mock_warp_opts.call_args_list:
+            assert call.kwargs['resampleAlg'] == gdal.GRA_NearestNeighbour
 
 
 def test_resample_and_reproject_open_none(victim):
@@ -263,7 +276,7 @@ def test_resample_and_reproject_open_none(victim):
 
 
 def test_resample_and_reproject_execution(victim, tmp_path):
-    """Verify GDAL dual-algorithm warps (Bilinear for B1/2, Nearest for B3), VRT build, and XML retention."""
+    """Verify GDAL dual-algorithm warps (Average for B1/2 downsampling, Nearest for B3), VRT build, and XML retention."""
     fake_tiff = tmp_path / "tile.tiff"
     fake_tiff.write_text("orig")
     xml_file = tmp_path / "tile.tiff.aux.xml"
@@ -287,7 +300,7 @@ def test_resample_and_reproject_execution(victim, tmp_path):
 
         # 1. Translate B1/2 and B3, 2. Translate VRT to final GeoTIFF
         assert mock_translate.call_count == 3
-        # 1. Warp B1/2 (Bilinear), 2. Warp B3 (Nearest Neighbor)
+        # 1. Warp B1/2 (Average), 2. Warp B3 (Nearest Neighbor)
         assert mock_warp.call_count == 2
         mock_vrt.assert_called_once()
         assert xml_file.exists()
@@ -364,14 +377,26 @@ def test_create_survey_end_date_tiff(victim, tmp_path):
 # Raster Processing & Single-Band Transformations
 # =====================================================================
 
-def test_create_slope(victim):
-    """Verify GDAL DEMProcessing is invoked with 'slope' algorithm."""
-    test_path = pathlib.Path("/tmp/tile.tiff")
-    expected_out = str(test_path.parent / "tile_slope.tiff")
+def test_create_slope(victim, tmp_path):
+    """Verify GDAL DEMProcessing is invoked with 'slope', finalized as COG, and renamed."""
+    test_path = tmp_path / "tile.tiff"
+    temp_slope_path = tmp_path / "temp_tile_slope.tiff"
+    final_slope_path = tmp_path / "tile_slope.tiff"
 
-    with patch('osgeo.gdal.DEMProcessing') as mock_dem:
+    def fake_dem(dest, src, alg, options=None):
+        pathlib.Path(dest).write_text("slope_data")
+
+    with patch('osgeo.gdal.DEMProcessing', side_effect=fake_dem) as mock_dem, \
+         patch.object(victim, 'finalize_cog') as mock_cog:
+
         victim.create_slope(test_path)
-        mock_dem.assert_called_once_with(expected_out, str(test_path), 'slope')
+
+        mock_dem.assert_called_once()
+        assert mock_dem.call_args[0][0] == str(temp_slope_path)
+        assert mock_dem.call_args[0][1] == str(test_path)
+        assert mock_dem.call_args[0][2] == 'slope'
+        mock_cog.assert_called_once_with(temp_slope_path)
+        assert final_slope_path.exists()
 
 
 def test_set_ground_to_nodata(victim, tmp_path):
@@ -412,7 +437,7 @@ def test_finalize_cog(victim, tmp_path):
     with patch('osgeo.gdal.Translate', side_effect=mock_translate_side_effect) as mock_translate:
         victim.finalize_cog(source_tiff)
 
-        temp_cog = tmp_path / "temp_tile.tiff"
+        temp_cog = tmp_path / "temp_cog_tile.tiff"
         mock_translate.assert_called_once_with(
             str(temp_cog),
             str(source_tiff),
@@ -421,7 +446,7 @@ def test_finalize_cog(victim, tmp_path):
                 "COMPRESS=DEFLATE",
                 "PREDICTOR=3",
                 "BLOCKSIZE=512",
-                "OVERVIEW_RESAMPLING=BILINEAR"
+                "OVERVIEW_RESAMPLING=NEAREST"
             ]
         )
         assert source_tiff.exists()
@@ -440,8 +465,14 @@ def test_rename_multiband(victim, tmp_path):
 
 
 def test_multiband_to_singleband(victim, tmp_path):
-    """Verify splitting multiband into singleband 1 (elevation) and 2 (uncertainty)."""
+    """Verify splitting multiband into singleband 1 (elevation) and 2 (uncertainty) COGs."""
     mb_path = tmp_path / "tile_mb.tiff"
+    expected_opts = [
+        "COMPRESS=DEFLATE",
+        "PREDICTOR=3",
+        "BLOCKSIZE=512",
+        "OVERVIEW_RESAMPLING=NEAREST"
+    ]
 
     with patch('osgeo.gdal.Translate') as mock_translate:
         # Band 1 test (Elevation: replaces '_mb' with '')
@@ -451,7 +482,8 @@ def test_multiband_to_singleband(victim, tmp_path):
             str(expected_b1),
             str(mb_path),
             bandList=[1],
-            creationOptions=["COMPRESS=DEFLATE"]
+            format="COG",
+            creationOptions=expected_opts
         )
 
         # Band 2 test (Uncertainty: replaces '_mb' with '_unc')
@@ -461,7 +493,8 @@ def test_multiband_to_singleband(victim, tmp_path):
             str(expected_b2),
             str(mb_path),
             bandList=[2],
-            creationOptions=["COMPRESS=DEFLATE"]
+            format="COG",
+            creationOptions=expected_opts
         )
 
 
@@ -476,7 +509,7 @@ def test_upload_current_tiles_to_s3(victim, tmp_path):
     dummy_file = tile_dir / "test_tile.tiff"
     dummy_file.write_text("data")
 
-    expected_s3_key = str(dummy_file.relative_to(tmp_path))
+    expected_s3_key = dummy_file.relative_to(tmp_path).as_posix()
 
     with patch(f'{TILING_PATH}.get_config_item', return_value="ocs-dev-csdl-hydrohealth"), \
          patch('boto3.client') as mock_client:
@@ -525,7 +558,7 @@ def test_process_tile_aws_success():
         status = _process_tile(param_inputs)
 
         instance.download_nbs_tile.assert_called_once_with(
-            'B1234567', 'ER1', 'regional_model', 8, temp_folder=pathlib.Path("/tmp/fake")
+            'B1234567', 'ER1', 'regional_model', temp_folder=pathlib.Path("/tmp/fake")
         )
         instance.resample_and_reproject.assert_called_once_with(fake_tiff, 8)
         instance.create_survey_end_date_tiff.assert_called_once_with(fake_tiff)
@@ -539,7 +572,6 @@ def test_process_tile_aws_success():
         # set_ground_to_nodata is intentionally commented out in _process_tile
         instance.set_ground_to_nodata.assert_not_called()
 
-        instance.finalize_cog.assert_called_once_with(fake_tiff)
         instance.upload_current_tiles_to_s3.assert_called_once()
         assert "successfully completed" in status
 
@@ -607,7 +639,7 @@ def test_run(victim):
          patch(f'{TILING_PATH}.get_config_item', return_value="sub"), \
          patch('os.getlogin', return_value="test_user"):
 
-        victim.run(tile_gdf, output_prefix="low_res", resolution=[8])
+        victim.run(tile_gdf, output_prefix="test_prefix", resolution=[8])
 
         # Verify Dask initialization for AWS
         victim.setup_dask.assert_called_once_with('aws', n_workers=1, threads_per_worker=1)
