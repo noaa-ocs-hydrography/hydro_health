@@ -122,8 +122,13 @@ def get_ecoregion_folders(param_lookup: dict[str, Any], output_prefix: str|bool)
     return list(selected_ecoregions['EcoRegion'].unique())
 
 
-def get_geojson_polygons(ecoregions: list[str], run_size: str = 'small') -> gpd.GeoDataFrame:
-    """Build a GeoDataFrame of square polygons for the requested EcoRegions."""
+def get_geojson_polygons(ecoregions: list[str], run_size: str = 'small', seed: int=None) -> gpd.GeoDataFrame:
+    """
+    Build a GeoDataFrame of square polygons for the requested EcoRegions.
+    :param list[str] ecoregions: List of ecoregion string IDs
+    :param str run_size: Value indicating run size, small, medium, large, or random
+    :param int|None seed: Integer value to pick the same or specific tile. None is random.
+    """
 
     # Format: (center_lon, center_lat)
     ecoregion_lookup = {
@@ -135,7 +140,6 @@ def get_geojson_polygons(ecoregions: list[str], run_size: str = 'small') -> gpd.
         "ER_6": (-70.00, 41.65),   # Northeast / New England Coast (Cape Cod, MA)
     }
 
-    # TODO could have alternate location for each ecoregion
     run_size_lookup = {
         'small': 0.015,
         'medium': 0.05,
@@ -144,6 +148,14 @@ def get_geojson_polygons(ecoregions: list[str], run_size: str = 'small') -> gpd.
     half_size = run_size_lookup.get(run_size, run_size_lookup['small'])
     side_length = half_size * 2
 
+    if run_size == 'random':
+        master_grid_geopackage = INPUTS / get_config_item('SHARED', 'MASTER_GRIDS')
+        all_ecoregions = gpd.read_file(
+            master_grid_geopackage,
+            layer=get_config_item('SHARED', 'ENHANCED_ECOREGIONS'),
+            columns=['EcoRegion']
+        )
+
     features = []
     for ecoregion in ecoregions:
         if ecoregion not in ecoregion_lookup:
@@ -151,28 +163,52 @@ def get_geojson_polygons(ecoregions: list[str], run_size: str = 'small') -> gpd.
                 f"Unknown ecoregion '{ecoregion}'. Choose from: {list(ecoregion_lookup.keys())}"
             )
 
-        lon, lat = ecoregion_lookup[ecoregion]
-        minx, maxx = lon - half_size, lon + half_size
-        miny, maxy = lat - half_size, lat + half_size
-        coords = [[[minx, miny], [minx, maxy], [maxx, maxy], [maxx, miny], [minx, miny]]]
+        if run_size == 'random':
+            selected_ecoregion = all_ecoregions[all_ecoregions['EcoRegion'] == ecoregion]
+            ecoregion_grid_tiles = gpd.read_file(
+                master_grid_geopackage,
+                layer=get_config_item("SHARED", "TILES"),
+                columns=["tile"],
+                mask=selected_ecoregion,
+            )
+            if ecoregion_grid_tiles.empty:
+                raise ValueError(f"No tiles found intersecting EcoRegion '{ecoregion}'.")
+            
+            random_tile = ecoregion_grid_tiles.sample(n=1, random_state=seed).to_crs("EPSG:4326")
+            geom = random_tile.geometry.iloc[0].buffer(-1e-5) # shrink to not select surrounding tiles
+            tile_id = random_tile['tile'].iloc[0]
+            
+            geometry_dict = geom.__geo_interface__
+            shape_length = round(geom.length, 6)
+            shape_area = round(geom.area, 6)
+            print(f"- Running on random tile ({tile_id})")
+        else:
+            lon, lat = ecoregion_lookup[ecoregion]
+            minx, maxx = lon - half_size, lon + half_size
+            miny, maxy = lat - half_size, lat + half_size
+            coords = [[[minx, miny], [minx, maxy], [maxx, maxy], [maxx, miny], [minx, miny]]]
+            
+            geometry_dict = {
+                "type": "Polygon",
+                "coordinates": coords,
+            }
+            shape_length = round(4 * side_length, 6)
+            shape_area = round(side_length ** 2, 6)
+            print(f"- Running on run_size - {run_size} location: {lon, lat}")
         er_id = int(ecoregion.split("_")[1])
-
         features.append({
             "type": "Feature",
             "id": er_id,
-            "geometry": {
-                "type": "Polygon",
-                "coordinates": coords,
-            },
+            "geometry": geometry_dict,
             "properties": {
                 "OBJECTID": er_id,
                 "Name": ecoregion,
-                "Text": None,
+                "Text": tile_id if run_size == 'random' else None,
                 "IntegerValue": None,
                 "DoubleValue": None,
                 "DateTime": None,
-                "Shape_Length": round(4 * side_length, 6),
-                "Shape_Area": round(side_length ** 2, 6),
+                "Shape_Length": shape_length,
+                "Shape_Area": shape_area,
             },
         })
 
