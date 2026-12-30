@@ -482,7 +482,10 @@ class BlueTopoEngine(Engine):
             temp_slope_path.rename(slope_file_path)
 
     def set_ground_to_nodata(self, tiff_file_path: pathlib.Path) -> None:
-        """Set positive elevation values to nodata (-9999) using memory-safe windowed processing."""
+        """
+        Set positive elevation values to nodata (-9999) using memory-safe windowed processing.
+        NOT USED
+        """
 
         no_data = -9999
         with rasterio.open(tiff_file_path, "r+") as src:
