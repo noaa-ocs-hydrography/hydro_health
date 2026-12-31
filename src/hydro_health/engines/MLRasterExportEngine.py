@@ -1633,7 +1633,7 @@ class MLRasterExportEngine(Engine):
         self,
         param_lookup: dict,
         output_prefix: str | bool = False,
-        overwrite_bluetopo_mosaics: bool = False,
+        overwrite_bluetopo_mosaics: bool = True,
     ) -> None:
         """Initialize shared engine state and raster-export settings."""
 
